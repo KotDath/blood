@@ -425,9 +425,10 @@ pub fn stage_check_body_root(env: Env, mut s: State, body: std.meta.Expr, scope:
     // could bump the thread's arena and hand the slice back past the caller's `Op.Leave`.
     let in_region = false
     if body.id < env.d.exprs.len() { v_at(mut s, body.id.to_u32()) }
-    s.elab.managed = true
     let root = try {
         let checked = try {
+            s.elab.managed = true
+            defer { s.elab.managed = false }
             let out = expr(env, mut s, Request { expr: body, scope: scope.clone(), ctx: checking(ret, .Return { site: at }), in_region })?
             let refined = if !node_open(mut s, out)? { refine_read_known(env, mut s, out, ret, .View, body, scope)? } else { out }
             let _ = elab_expect(env, mut s, refined, ret, .Read, .Return { site: at }, .TypeMismatch)?
@@ -437,13 +438,12 @@ pub fn stage_check_body_root(env: Env, mut s: State, body: std.meta.Expr, scope:
             blood.Rejected { diags } => fail stage_fail_diags(env, mut s, diags)?
             _ => ?
         }
-        s.elab.managed = false
         check_view_diags(mut s)?
         stage_check_recovered(mut s)?
         checked
     } catch {
-        blood.Rejected { diags } => { s.elab.managed = false; fail reject_recovered(mut s, diags) }
-        blood.Unsupported { feature, site: blame, rule } => { s.elab.managed = false; fail blood.Unsupported { feature, site: blame, rule } }
+        blood.Rejected { diags } => fail reject_recovered(mut s, diags)
+        _ => ?
     }
     stage_result_owned(env, mut s, root, at)?
     root

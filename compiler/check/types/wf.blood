@@ -190,9 +190,9 @@ priv fn check_header_bound_sig(env: Env, mut s: State, sig: blood.Sig, slot: blo
     // bound; explicit bounds (e.g. `Shared<T: Discard>`) run through `bound_evidence` above.
     if !blood.sig_is_data(sig.node) {
         let cut = ty_cut(s)
+        defer { ty_cut_back(mut s, cut) }
         let actual: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, arg, at)? for arg in args]
         call_linear_args(env, mut s, sig.generics, actual, at)?
-        ty_cut_back(mut s, cut)
     }
 }
 
@@ -244,7 +244,7 @@ priv fn header_trait_args(env: Env, mut s: State, target: blood.SlotPath, args: 
     if args.len() == 0 { return }
     let sig = nominal_sig_view(env, target, at)?
     let cut = ty_cut(s)
+    defer { ty_cut_back(mut s, cut) }
     let actual: Vec<blood.TyId> = [import_ty(env, mut s, env.own.types, blood.SlotPath { slots: [] }, arg, at)? for arg in args]
     call_linear_args(env, mut s, sig.generics, actual, at)?
-    ty_cut_back(mut s, cut)
 }
