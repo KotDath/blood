@@ -1,0 +1,11 @@
+namespace ui.aurora
+
+test "Wayland byte ranges delete whole graphemes only" {
+    let bytes = std.bytes.of_str("яé😀")
+    assert delete_count(bytes.view_of(), 0, 9) == 3
+    assert delete_count(bytes.view_of(), 2, 5) == 1
+    assert delete_count(bytes.view_of(), 2, 3) == -1
+    assert delete_count(bytes.view_of(), 1, 5) == -1
+    assert delete_count(bytes.view_of(), 5, 10) == -1
+    assert !ui.FieldSpec {}.share_ime_context
+}

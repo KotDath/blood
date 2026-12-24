@@ -1,0 +1,20 @@
+namespace ui.aurora
+
+priv struct Hello { greeted: bool = false }
+priv enum Msg { Greet }
+
+priv fn draw(s: Hello, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2563ebu32, 1.0)), radius: 16.0, text_align: .Some(.Center) })
+    v.col("root", ui.Box { align: .Center, justify: .Center, h: .Fill }) { v =>
+        v.button_box("greet", if s.greeted { "Hello, Aurora!" } else { "Tap me" }, .Fixed(240.0), .Fixed(56.0), style, .Greet)
+    }
+}
+
+priv fn update(mut s: Hello, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg { .Greet => s.greeted = !s.greeted }
+    cmds
+}
+
+pub fn run(width: f32, height: f32) -> u8 needs { ui.WindowHost } {
+    ui.run("Hello Blood", width, height, Hello {}, draw, update)
+}

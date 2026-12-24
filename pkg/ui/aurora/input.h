@@ -28,6 +28,8 @@ typedef struct {
     unsigned head, length;
     bool failed, touching, pressed, inside;
     int32_t finger, tx, ty, px, py;
+    int32_t start_x, start_y, last_y;
+    bool pending_tap, scrolling;
 } AuroraInput;
 
 void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id, uint32_t version);

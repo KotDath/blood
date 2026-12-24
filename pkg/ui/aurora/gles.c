@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
 #include "../linux/ui_linux.h"
 #include "../ui_host_abi.h"
 #include "../ui_clips.h"
@@ -553,7 +553,7 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
     return glGetError() == GL_NO_ERROR;
 }
 
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
 // Linux's shaper returns pixel positions, normalized UVs and point-space clips.
 typedef struct { GlyphInst glyph; blood_f32x4 clip; } AtlasEntry;
 struct AuroraText {

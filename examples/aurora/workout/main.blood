@@ -1,0 +1,282 @@
+namespace ui.aurora
+
+@derive(Copy, Eq)
+priv enum Tab { Train, History, Stats, Exercises }
+
+priv enum Msg {
+    Go { tab: Tab }, Begin { title: str }, Choose { exercise: str },
+    Edit { slot: u64, change: ui.FieldChange },
+    Add, Toggle { index: u64 }, Remove { index: u64 }, Complete, Discard,
+    NewExercise, DropExercise { index: u64 }, DropWorkout { index: u64 }, Retry
+}
+
+priv struct App {
+    state: State
+    stats: Stats
+    tab: Tab = .Train
+    exercise: ui.TextField = ui.TextField {}
+    kg: ui.TextField = ui.TextField {}
+    reps: ui.TextField = ui.TextField {}
+    name: ui.TextField = ui.TextField {}
+    muscle: ui.TextField = ui.TextField {}
+    warning: str = ""
+    locked: bool = false
+    unsaved: bool = false
+}
+
+priv fn initial(move st: State) -> App {
+    let stats = stats_of(st)
+    App { state: move st, stats: move stats }
+}
+
+priv fn number(x: f64) -> str {
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    let n = tenths / 10u64
+    let frac = tenths % 10u64
+    if frac == 0 { "${n}" } else { "${n}.${frac}" }
+}
+
+priv fn label(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: u32) {
+    let style = v.style(ui.Style { color: .Some(ui.Color.from_rgb(color, 1.0)), font: ui.Font.sized(size, ui.FACE_MEDIUM) })
+    v.text_box(key, text, .Fill, .Fixed(size + 10.0), style)
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg, primary: bool) {
+    let bg = if primary { 0x2563ebu32 } else { 0x30465bu32 }
+    let style = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(bg, 1.0)), pressed_bg: .Some(ui.Color.from_rgb(0x397bf4u32, 1.0))
+        radius: 11.0, text_align: .Some(.Center), text_trim: .Cap, font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    v.button_box(key, text, .Fill, .Fixed(42.0), style, move msg)
+}
+
+priv fn field(mut v: ui.View<Msg>, key: str, placeholder: str, f: ui.TextField, slot: u64) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x0e1c2au32, 1.0)), radius: 10.0,
+        font: ui.Font.sized(16.0, 0), pad: ui.Insets.xy(10.0, 11.0) })
+    v.text_field(key, placeholder, f, ui.FieldSpec { h: .Fixed(44.0), style }, |move change| {
+        Msg.Edit { slot, change: move change }
+    })
+}
+
+priv fn row() -> ui.Box { ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center } }
+
+priv fn card(mut v: ui.View<Msg>) -> ui.Box {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x23374au32, 1.0)), radius: 15.0, pad: ui.Insets.all(12.0) })
+    ui.Box { style: st, w: .Fill, h: .Hug, gap: 5.0 }
+}
+
+priv fn overview(stats: Stats, mut v: ui.View<Msg>) {
+    let box = card(mut v)
+    v.col("summary", box) { v =>
+        label(mut v, "volume", "${number(stats.total_volume)} kg", 26.0, 0x72efc2u32)
+        label(mut v, "counts", "Workouts: ${stats.workouts}    Sets: ${stats.total_sets}    Reps: ${stats.total_reps}", 14.0, 0xe7f0ffu32)
+    }
+}
+
+priv fn train(s: App, mut v: ui.View<Msg>) {
+    let w = s.state.active
+    let box = card(mut v)
+    if w.id == 0 {
+        overview(s.stats, mut v)
+        label(mut v, "start", "START A WORKOUT", 13.0, 0x9dbbd6u32)
+        button(mut v, "quick", "Quick workout", .Begin { title: "Quick Workout" }, true)
+        for i in 0u64..s.state.templates.len() {
+            let t = s.state.templates[i]
+            v.col("template${i}", box) { v =>
+                button(mut v, "begin", t.name, .Begin { title: t.name.clone() }, false)
+                label(mut v, "focus", t.focus, 13.0, 0xbed0e6u32)
+                for j in 0u64..t.exercises.len() {
+                    label(mut v, "exercise${j}", t.exercises[j], 12.0, 0x9dbbd6u32)
+                }
+            }
+        }
+        return
+    }
+    label(mut v, "title", w.name, 22.0, 0xffffffu32)
+    label(mut v, "summary", "${w.date}    ${w.sets.len()} sets    ${number(workout_volume(w))} kg", 14.0, 0x72efc2u32)
+    field(mut v, "exercise", "Exercise", s.exercise, 0)
+    v.row("values", row()) { v =>
+        field(mut v, "weight", "Weight, kg", s.kg, 1)
+        field(mut v, "reps", "Reps", s.reps, 2)
+    }
+    button(mut v, "add", "+ Add set", .Add, true)
+    v.row("actions", row()) { v =>
+        button(mut v, "discard", "Discard", .Discard, false)
+        button(mut v, "finish", "Finish", .Complete, false)
+    }
+    let suggestions = suggestions_for(s.state)
+    for i in 0u64..suggestions.len() {
+        button(mut v, "pick${i}", suggestions[i], .Choose { exercise: suggestions[i].clone() }, false)
+    }
+    label(mut v, "sets", if w.sets.len() == 0 { "No sets yet" } else { "SETS" }, 14.0, 0x9dbbd6u32)
+    for offset in 0u64..w.sets.len() {
+        let i = w.sets.len() - offset - 1
+        let item = w.sets[i]
+        v.col("set${i}", box) { v =>
+            label(mut v, "name", "${item.exercise} · ${item.muscle}", 15.0, 0xffffffu32)
+            label(mut v, "details", "${number(item.weight)} kg × ${item.reps}", 15.0, 0x72efc2u32)
+            v.row("actions", row()) { v =>
+                button(mut v, "toggle", if item.done { "Done" } else { "Skipped" }, .Toggle { index: i }, item.done)
+                button(mut v, "remove", "Remove", .Remove { index: i }, false)
+            }
+        }
+    }
+}
+
+priv fn history(s: App, mut v: ui.View<Msg>) {
+    let box = card(mut v)
+    if s.state.history.len() == 0 { label(mut v, "empty", "No workouts yet", 18.0, 0xbed0e6u32) }
+    for offset in 0u64..s.state.history.len() {
+        let i = s.state.history.len() - offset - 1
+        let w = s.state.history[i]
+        v.col("workout${w.id}", box) { v =>
+            label(mut v, "title", w.name, 20.0, 0xffffffu32)
+            label(mut v, "date", "${w.date} · ${w.sets.len()} sets · ${number(workout_volume(w))} kg", 14.0, 0x72efc2u32)
+            for j in 0u64..w.sets.len() {
+                let item = w.sets[j]
+                label(mut v, "set${j}", "${item.exercise}   ${number(item.weight)} kg × ${item.reps}", 14.0, 0xe7f0ffu32)
+            }
+            button(mut v, "delete", "Delete workout", .DropWorkout { index: i }, false)
+        }
+    }
+}
+
+priv fn statistics(st: Stats, mut v: ui.View<Msg>) {
+    overview(st, mut v)
+    label(mut v, "avg", "Average sets: ${number(st.avg_sets)}", 15.0, 0xbed0e6u32)
+    label(mut v, "prs", "PERSONAL RECORDS", 14.0, 0x72efc2u32)
+    if st.prs.len() == 0 { label(mut v, "empty", "Finish your first workout", 16.0, 0xbed0e6u32) }
+    let box = card(mut v)
+    for i in 0u64..st.prs.len() {
+        let p = st.prs[i]
+        v.col("pr${i}", box) { v =>
+            label(mut v, "name", p.exercise, 17.0, 0xffffffu32)
+            label(mut v, "date", "${number(p.weight)} kg × ${p.reps}    ${p.date}", 14.0, 0xbed0e6u32)
+        }
+    }
+    label(mut v, "muscles", "MUSCLE GROUPS", 14.0, 0x72efc2u32)
+    let peak = 1.0
+    for m in st.muscles { if m.volume > peak { peak = m.volume } }
+    for i in 0u64..st.muscles.len() {
+        let m = st.muscles[i]
+        label(mut v, "group${i}", "${m.muscle}    ${m.sets} sets    ${number(m.volume)} kg", 15.0, 0xffffffu32)
+        let fraction = (m.volume / peak).to_f32()
+        v.canvas_static("bar${i}", ui.Size { w: 280.0, h: 10.0 }) { mut c =>
+            c.line(ui.canvas.Pt.new(4.0, 5.0), ui.canvas.Pt.new(4.0 + 272.0 * fraction, 5.0),
+                ui.canvas.StrokeStyle { width: 6.0, ink: ui.Color.from_rgb(0x72efc2u32, 1.0) })
+        }
+    }
+}
+
+priv fn catalog(s: App, mut v: ui.View<Msg>) {
+    field(mut v, "name", "Exercise name", s.name, 3)
+    field(mut v, "muscle", "Muscle group", s.muscle, 4)
+    button(mut v, "add", "+ Add exercise", .NewExercise, true)
+    label(mut v, "catalog", "CATALOG · ${s.state.exercises.len()}", 14.0, 0x72efc2u32)
+    for i in 0u64..s.state.exercises.len() {
+        let ex = s.state.exercises[i]
+        v.row("ex${i}", row()) { v =>
+            v.col("text", ui.Box { w: .Fill, h: .Hug }) { v =>
+                label(mut v, "title", ex.name, 15.0, 0xffffffu32)
+                label(mut v, "group", ex.muscle, 12.0, 0xbed0e6u32)
+            }
+            v.col("action", ui.Box { w: .Fixed(76.0), h: .Hug }) { v =>
+                button(mut v, "remove", "Remove", .DropExercise { index: i }, false)
+            }
+        }
+    }
+}
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    let pad = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+    v.col("root", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 10.0 }) { v =>
+        label(mut v, "title", "Workout Blood", 24.0, 0xffffffu32)
+        v.row("tabs", row()) { v =>
+            button(mut v, "train", "Train", .Go { tab: .Train }, s.tab == .Train)
+            button(mut v, "history", "History", .Go { tab: .History }, s.tab == .History)
+            button(mut v, "stats", "Stats", .Go { tab: .Stats }, s.tab == .Stats)
+            button(mut v, "catalog", "Library", .Go { tab: .Exercises }, s.tab == .Exercises)
+        }
+        if s.locked { label(mut v, "error", "Cannot read workout.json", 16.0, 0xffaa99u32) }
+        else {
+            if s.unsaved { button(mut v, "retry", "Save failed · Retry", .Retry, true) }
+            if s.warning.len > 0 { label(mut v, "warning", s.warning, 14.0, 0xffaa99u32) }
+            match s.tab {
+                .Train => v.scroll("train", ui.Box.fill()) { v =>
+                    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { v => train(s, mut v) }
+                }
+                .History => v.scroll("history", ui.Box.fill()) { v =>
+                    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { v => history(s, mut v) }
+                }
+                .Stats => v.scroll("stats", ui.Box.fill()) { v =>
+                    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { v => statistics(s.stats, mut v) }
+                }
+                .Exercises => v.scroll("library", ui.Box.fill()) { v =>
+                    v.col("body", ui.Box { w: .Fill, h: .Hug, gap: 9.0 }) { v => catalog(s, mut v) }
+                }
+            }
+        }
+    }
+}
+
+priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if s.locked { return cmds }
+    s.warning = ""
+    match move msg {
+        .Go { tab } => { s.tab = tab; return cmds }
+        .Edit { slot, change } => {
+            let _ = match slot {
+                0 => s.exercise.apply_change(change)
+                1 => s.kg.apply_change(change)
+                2 => s.reps.apply_change(change)
+                3 => s.name.apply_change(change)
+                _ => s.muscle.apply_change(change)
+            }
+            return cmds
+        }
+        .Begin { title } => {
+            start(mut s.state, title, today())
+            s.exercise.set("")
+            s.kg.set("")
+            s.reps.set("")
+        }
+        .Choose { exercise } => { s.exercise.set(exercise); return cmds }
+        .Add => {
+            if !add_set(mut s.state, s.exercise.value, s.kg.value, s.reps.value) {
+                s.warning = "Check exercise, weight and reps"
+                return cmds
+            }
+        }
+        .Toggle { index } => {
+            if index < s.state.active.sets.len() { s.state.active.sets[index].done = !s.state.active.sets[index].done }
+        }
+        .Remove { index } => { let _ = s.state.active.sets.try_remove(index) }
+        .Complete => { finish(mut s.state); s.stats = stats_of(s.state) }
+        .Discard => { s.state.active = empty_workout() }
+        .DropWorkout { index } => { let _ = s.state.history.try_remove(index); s.stats = stats_of(s.state) }
+        .NewExercise => {
+            if !add_exercise(mut s.state, s.name.value, s.muscle.value) {
+                s.warning = "Enter a new exercise name"
+                return cmds
+            }
+            s.name.set("")
+            s.muscle.set("")
+        }
+        .DropExercise { index } => { let _ = s.state.exercises.try_remove(index) }
+        .Retry => {}
+    }
+    s.unsaved = !save(s.state)
+    cmds
+}
+
+pub fn run(width: f32, height: f32) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let app = match load() {
+        .Some(st) => initial(move st)
+        .None => {
+            let a = initial(default_state())
+            a.locked = true
+            a
+        }
+    }
+    ui.run("Workout Blood", width, height, move app, draw, update)
+}

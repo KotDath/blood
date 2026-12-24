@@ -1,0 +1,40 @@
+namespace ui.aurora
+test "stats, prs and muscles" {
+    let st = default_state()
+    let sets1: Vec<SetEntry> = [
+        SetEntry { exercise: "Bench Press", muscle: "Chest", weight: 80.0, reps: 8, done: true },
+        SetEntry { exercise: "Overhead Press", muscle: "Shoulders", weight: 40.0, reps: 10, done: true },
+    ]
+    let sets2: Vec<SetEntry> = [
+        SetEntry { exercise: "Bench Press", muscle: "Chest", weight: 90.0, reps: 5, done: true },
+        SetEntry { exercise: "Overhead Press", muscle: "Shoulders", weight: 40.0, reps: 8, done: false },
+    ]
+    st.history.push(Workout { id: 1u64, date: "2026-12-20", name: "Push", sets: sets1 })
+    st.history.push(Workout { id: 2u64, date: "2026-12-22", name: "Push", sets: sets2 })
+    let stats = stats_of(st)
+    assert stats.workouts == 2i64
+    assert stats.total_sets == 3i64
+    assert stats.total_volume == 1490.0
+    assert stats.prs.len() == 2u64
+    assert stats.prs[0].exercise == "Bench Press"
+    assert stats.prs[0].weight == 90.0
+    assert stats.prs[1].weight == 40.0
+    assert workout_volume(st.history[1]) == 450.0
+}
+
+test "workout persists fractional weights and drops unchecked sets" {
+    let st = default_state()
+    start(mut st, "Push", "2026-12-24")
+    assert suggestions_for(st)[0] == "Bench Press"
+    assert !add_set(mut st, "Bench Press", "-1", "8")
+    assert !add_set(mut st, "Bench Press", "10", "0")
+    assert add_set(mut st, "Bench Press", "82,5", "8")
+    assert add_set(mut st, "Жим", "40", "10")
+    st.active.sets[1].done = false
+    let restored = std.json.decode<State>(std.json.encode(st))?
+    finish(mut restored)
+    assert restored.active.id == 0
+    assert restored.history[0].sets.len() == 1
+    assert stats_of(restored).total_volume == 660.0
+    assert !add_exercise(mut restored, "Жим", "Chest")
+}

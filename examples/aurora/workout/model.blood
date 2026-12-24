@@ -1,0 +1,319 @@
+namespace ui.aurora
+
+@derive(std.Json)
+pub struct Exercise {
+    name: str
+    muscle: str
+}
+
+@derive(std.Json)
+pub struct SetEntry {
+    exercise: str
+    muscle: str
+    weight: f64
+    reps: u64
+    done: bool = true
+}
+
+@derive(std.Json)
+pub struct Workout {
+    id: u64
+    date: str
+    name: str
+    sets: Vec<SetEntry>
+}
+
+@derive(std.Json)
+pub struct Template {
+    name: str
+    focus: str
+    exercises: Vec<str>
+}
+
+@derive(std.Json)
+pub struct State {
+    next_id: u64
+    exercises: Vec<Exercise>
+    templates: Vec<Template>
+    active: Workout
+    history: Vec<Workout>
+}
+
+@derive(std.Json)
+pub struct Pr {
+    exercise: str
+    weight: f64
+    reps: u64
+    date: str
+}
+
+@derive(std.Json)
+pub struct MuscleStat {
+    muscle: str
+    sets: i64
+    volume: f64
+}
+
+@derive(std.Json)
+pub struct Stats {
+    workouts: i64
+    total_sets: i64
+    total_reps: i64
+    total_volume: f64
+    avg_sets: f64
+    prs: Vec<Pr>
+    muscles: Vec<MuscleStat>
+}
+
+priv fn empty_workout() -> Workout {
+    Workout { id: 0u64, date: "", name: "", sets: [] }
+}
+
+priv fn default_state() -> State {
+    State {
+        next_id: 1u64,
+        exercises: [
+            Exercise { name: "Bench Press", muscle: "Chest" },
+            Exercise { name: "Incline Dumbbell Press", muscle: "Chest" },
+            Exercise { name: "Overhead Press", muscle: "Shoulders" },
+            Exercise { name: "Triceps Pushdown", muscle: "Triceps" },
+            Exercise { name: "Deadlift", muscle: "Back" },
+            Exercise { name: "Barbell Row", muscle: "Back" },
+            Exercise { name: "Pull-Up", muscle: "Back" },
+            Exercise { name: "Bicep Curl", muscle: "Biceps" },
+            Exercise { name: "Squat", muscle: "Legs" },
+            Exercise { name: "Romanian Deadlift", muscle: "Hamstrings" },
+            Exercise { name: "Leg Press", muscle: "Legs" },
+            Exercise { name: "Calf Raise", muscle: "Calves" },
+            Exercise { name: "Plank", muscle: "Core" },
+            Exercise { name: "Running", muscle: "Cardio" },
+        ],
+        templates: [
+            Template {
+                name: "Push",
+                focus: "Chest · Shoulders · Triceps",
+                exercises: ["Bench Press", "Overhead Press", "Incline Dumbbell Press", "Triceps Pushdown"],
+            },
+            Template {
+                name: "Pull",
+                focus: "Back · Biceps",
+                exercises: ["Deadlift", "Barbell Row", "Pull-Up", "Bicep Curl"],
+            },
+            Template {
+                name: "Legs",
+                focus: "Quads · Hamstrings · Calves",
+                exercises: ["Squat", "Romanian Deadlift", "Leg Press", "Calf Raise"],
+            },
+            Template {
+                name: "Full Body",
+                focus: "Strength basics",
+                exercises: ["Squat", "Bench Press", "Barbell Row", "Overhead Press"],
+            },
+        ],
+        active: empty_workout(),
+        history: [],
+    }
+}
+
+priv fn workout_volume(w: Workout) -> f64 {
+    let vol: f64 = 0.0
+    let i: u64 = 0u64
+    while i < w.sets.len() {
+        if w.sets[i].done {
+            vol += w.sets[i].weight * w.sets[i].reps.to_f64()
+        }
+        i += 1u64
+    }
+    vol
+}
+
+priv fn stats_of(st: State) -> Stats {
+    let workouts: i64 = st.history.len().to_i64()
+    let total_sets: i64 = 0
+    let total_reps: i64 = 0
+    let total_volume: f64 = 0.0
+    let prs: Vec<Pr> = []
+    let muscles: Vec<MuscleStat> = []
+
+    let wi: u64 = st.history.len()
+    while wi > 0u64 {
+        wi -= 1u64
+        let w: Workout = st.history[wi].clone()
+        let si: u64 = 0u64
+        while si < w.sets.len() {
+            let s: SetEntry = w.sets[si].clone()
+            if s.done {
+                total_sets += 1
+                total_reps += s.reps.to_i64()
+                let vol: f64 = s.weight * s.reps.to_f64()
+                total_volume += vol
+
+                let mi: u64 = 0u64
+                let found_m: bool = false
+                while mi < muscles.len() && !found_m {
+                    if muscles[mi].muscle == s.muscle {
+                        muscles[mi].sets += 1
+                        muscles[mi].volume += vol
+                        found_m = true
+                    } else {
+                        mi += 1u64
+                    }
+                }
+                if !found_m {
+                    muscles.push(MuscleStat { muscle: s.muscle.clone(), sets: 1, volume: vol })
+                }
+
+                let pi: u64 = 0u64
+                let found_p: bool = false
+                while pi < prs.len() && !found_p {
+                    if prs[pi].exercise == s.exercise {
+                        found_p = true
+                        if s.weight > prs[pi].weight || (s.weight == prs[pi].weight && s.reps > prs[pi].reps) {
+                            prs[pi].weight = s.weight
+                            prs[pi].reps = s.reps
+                            prs[pi].date = w.date.clone()
+                        }
+                    } else {
+                        pi += 1u64
+                    }
+                }
+                if !found_p {
+                    prs.push(Pr {
+                        exercise: s.exercise.clone(),
+                        weight: s.weight,
+                        reps: s.reps,
+                        date: w.date.clone(),
+                    })
+                }
+            }
+            si += 1u64
+        }
+    }
+
+    let avg_sets: f64 = 0.0
+    if workouts > 0i64 {
+        avg_sets = total_sets.to_f64() / workouts.to_f64()
+    }
+
+    Stats {
+        workouts: workouts,
+        total_sets: total_sets,
+        total_reps: total_reps,
+        total_volume: total_volume,
+        avg_sets: avg_sets,
+        prs: prs,
+        muscles: muscles,
+    }
+}
+
+priv fn suggestions_for(st: State) -> Vec<str> {
+    let res: Vec<str> = []
+    if st.active.id == 0u64 {
+        return res
+    }
+    let ti: u64 = 0u64
+    let matched: bool = false
+    while ti < st.templates.len() && !matched {
+        if st.templates[ti].name == st.active.name {
+            let k: u64 = 0u64
+            while k < st.templates[ti].exercises.len() {
+                res.push(st.templates[ti].exercises[k].clone())
+                k += 1u64
+            }
+            matched = true
+        } else {
+            ti += 1u64
+        }
+    }
+    if !matched {
+        let k: u64 = 0u64
+        while k < st.exercises.len() && k < 6u64 {
+            res.push(st.exercises[k].name.clone())
+            k += 1u64
+        }
+    }
+    res
+}
+
+priv fn add_exercise(mut st: State, name: str, muscle: str) -> bool {
+    let clean = name.trim()
+    if clean.len == 0 { return false }
+    for ex in st.exercises {
+        if ex.name == clean { return false }
+    }
+    st.exercises.push(Exercise { name: clean.clone(), muscle: if muscle.trim().len == 0 { "Other" } else { muscle.trim().clone() } })
+    true
+}
+
+priv fn start(mut st: State, title: str, date: str) {
+    if st.active.id != 0 { return }
+    st.active = Workout { id: st.next_id, date: date.clone(), name: title.clone(), sets: [] }
+    st.next_id += 1
+}
+
+priv fn add_set(mut st: State, name: str, weight: str, reps: str) -> bool {
+    let ex = name.trim()
+    if st.active.id == 0 || ex.len == 0 { return false }
+    let kg = try { std.num.parse_f64(std.text.replace(weight.trim(), ",", "."))? } catch {
+        std.Malformed { .. } => return false
+    }
+    let n = try { std.num.parse_u64(reps.trim())? } catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    if !(kg >= 0.0 && kg <= 10000.0) || n == 0 || n > 100000 { return false }
+    let _ = add_exercise(mut st, ex, "")
+    let group: str = "Other"
+    for item in st.exercises {
+        if item.name == ex { group = item.muscle.clone() }
+    }
+    st.active.sets.push(SetEntry { exercise: ex.clone(), muscle: group, weight: kg, reps: n })
+    true
+}
+
+priv fn finish(mut st: State) {
+    let done = empty_workout()
+    done.id = st.active.id
+    done.date = st.active.date.clone()
+    done.name = st.active.name.clone()
+    for item in st.active.sets {
+        if item.done { done.sets.push(item.clone()) }
+    }
+    if done.sets.len() > 0 { st.history.push(move done) }
+    st.active = empty_workout()
+}
+
+priv fn today() -> str needs { std.sys.Clock } {
+    let stamp = std.sys.Clock.wall()
+    let local = try { std.time.local(stamp)? } catch {
+        std.sys.IoError { .. } => std.time.utc(stamp)
+    }
+    std.time.format_date(local.date)
+}
+
+priv fn store_dir() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len == 0 { return "" }
+    "${home}/.local/share/ru.kotdath/workoutnative"
+}
+
+priv fn load() -> Option<State> needs { std.sys.Fs, std.sys.Env } {
+    let dir = store_dir()
+    if dir.len == 0 { return .None }
+    let raw = try { std.sys.Fs.read_text("${dir}/workout.json")? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .Some(default_state())
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    try { .Some(std.json.decode<State>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn save(st: State) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let dir = store_dir()
+    if dir.len == 0 { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("${dir}/workout.json", std.json.encode(st))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

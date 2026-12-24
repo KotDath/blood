@@ -12,12 +12,12 @@ set(stage "${CMAKE_CURRENT_BINARY_DIR}/blood-aurora-${TARGET_CPU}-${nonce}")
 file(MAKE_DIRECTORY "${stage}/pkg/ui")
 file(WRITE "${stage}/workspace.blood" [=[
 Workspace {
-    members: ["std", "pkg/abi", "pkg/ui", "pkg/ui/authority", "pkg/ui/doc",
+    members: ["std", "pkg/abi", "pkg/verify", "pkg/ui", "pkg/ui/authority", "pkg/ui/doc",
               "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens", "pkg/ui/aurora"]
 }
 ]=])
 file(COPY "${root}/std" DESTINATION "${stage}" FILES_MATCHING PATTERN "*.blood")
-file(COPY "${root}/pkg/abi" "${root}/pkg/ui" DESTINATION "${stage}/pkg"
+file(COPY "${root}/pkg/abi" "${root}/pkg/verify" "${root}/pkg/ui" DESTINATION "${stage}/pkg"
      FILES_MATCHING PATTERN "*.blood")
 set(example counter)
 # Extend only the Aurora copy of the service. The generated desktop C ABI
@@ -42,7 +42,37 @@ if(AURORA_SHOWCASE)
     set(AURORA_RUN ui.smoke.run)
     set(AURORA_NAME showcase)
 endif()
-if(AURORA_SOURCE)
+if(AURORA_APP_DIR)
+    set(example app)
+    set(pkg "${stage}/pkg/ui/aurora")
+    file(REMOVE "${pkg}/counter.blood" "${pkg}/counter_tests.blood")
+    file(GLOB files "${AURORA_APP_DIR}/*.blood")
+    foreach(src IN LISTS files)
+        get_filename_component(name "${src}" NAME)
+        if(name MATCHES "^(ime|package|entry)\\.blood$")
+            message(FATAL_ERROR "Reserved filename ${name}")
+        endif()
+        configure_file("${src}" "${pkg}/${name}" COPYONLY)
+    endforeach()
+    file(READ "${pkg}/package.blood" package)
+    string(REPLACE "caps: []" "caps: [${AURORA_CAPS}]" package "${package}")
+    file(WRITE "${pkg}/package.blood" "${package}")
+    string(REPLACE ".Fs" "std.sys.SystemFs" layers "${AURORA_CAPS}")
+    string(REPLACE ".Env" "std.sys.SystemEnv" layers "${layers}")
+    string(REPLACE ".Clock" "std.sys.Clock.Live" layers "${layers}")
+    if(layers)
+        set(layers ", ${layers}")
+    endif()
+    string(CONFIGURE [=[
+namespace ui.aurora
+
+@export("blood_aurora_app")
+pub fn app_entry(width: f32, height: f32) -> u8 {
+    provide { ui.WindowHost@layers@ } { run(width, height) }
+}
+]=] entry @ONLY)
+    file(WRITE "${pkg}/entry.blood" "${entry}")
+elseif(AURORA_SOURCE)
     if(NOT AURORA_NAME MATCHES "^[a-z][a-z0-9_]*$" OR
        NOT AURORA_RUN MATCHES "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+$")
         message(FATAL_ERROR "Pass AURORA_SOURCE, AURORA_NAME and a qualified AURORA_RUN function")
@@ -75,6 +105,13 @@ endif()
 string(SUBSTRING "${manifest}" 0 ${start} prefix)
 string(SUBSTRING "${manifest}" ${end} -1 suffix)
 file(WRITE "${stage}/pkg/ui/package.blood" "${prefix}${suffix}")
+if(AURORA_TEST)
+    execute_process(COMMAND "${BLOOD}" test pkg/ui/aurora/
+        WORKING_DIRECTORY "${stage}" RESULT_VARIABLE result)
+    if(NOT result EQUAL 0)
+        message(FATAL_ERROR "Application tests failed: ${result}")
+    endif()
+endif()
 execute_process(COMMAND "${BLOOD}" build ui.aurora --emit staticlib
     --target linux-${TARGET_CPU} -o "${stage}/core.a"
     WORKING_DIRECTORY "${stage}" RESULT_VARIABLE result)
@@ -85,5 +122,8 @@ endif()
 file(SHA256 "${stage}/core.a" digest)
 set(archive "${CMAKE_CURRENT_BINARY_DIR}/${example}-${TARGET_CPU}-${digest}.a")
 configure_file("${stage}/core.a" "${archive}" COPYONLY)
+if(AURORA_RESULT)
+    file(WRITE "${AURORA_RESULT}" "${archive}")
+endif()
 file(REMOVE_RECURSE "${stage}")
 message(STATUS "Link this archive in the Aurora SDK: ${archive}")

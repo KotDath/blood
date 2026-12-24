@@ -8,6 +8,47 @@ for maximized `wl_shell` windows. The compositor's surface extension and
 `zwp_text_input_v2` are Wayland protocols. No Qt, QML, wgpu or Vulkan
 runtime is required. HarfBuzz itself is written in C++.
 
+## Standalone applications
+
+From the repository root with Blood 0.0.22 on PATH and CMake 3.21+:
+
+```sh
+cp -r examples/aurora/hello ~/hello
+cmake -DAPP="$HOME/hello" -DHOST=ON -P pkg/ui/aurora/build.cmake
+cmake -DAPP=examples/aurora/workout -P pkg/ui/aurora/build.cmake
+cmake -DAPP=examples/aurora/workout -DARCH=aarch64 -P pkg/ui/aurora/build.cmake
+```
+
+Use `-DBLOOD=/absolute/path/to/blood` to select the compiler. Host mode
+runs the Blood tests and headless CTest suite (dependencies below). The
+RPM commands run Blood tests, build, sign and validate the regular package
+in one invocation. Output: `$HOME/blood-apps/<arch>/` (`-DOUT=...`).
+Run builds sequentially per output directory and architecture.
+
+The RPM driver targets an x86_64 Linux host with Docker's default context,
+`rsvg-convert`, Bison, m4 and the Wayland XML (`-DTEXT_PROTOCOL=...`).
+It expects `aurora-devkit:local` (`-DDEVKIT=...`) with CMake, Ninja,
+wayland-scanner, native SDK headers, `/opt/cross` for ARM64, rpmbuild,
+rpmsign-external and rpm-validator. Dependencies are downloaded on first
+use (`-DDEPS=...` selects the archive cache). Only the offline signing
+container mounts the SDK signing directory (`-DKEYS=...`, default
+`~/AuroraOS/package-signing`). Use a trusted DevKit image.
+
+Edit `app.json` (three-part lowercase ID, ASCII title, version, release),
+`icon.svg` and the top-level Blood sources. The generated entry calls
+`ui.aurora.run(width, height)` with logical dimensions. Declare any
+required `Fs`, `Env`, `Clock` capabilities in `caps`. Set `swipe` to true
+for vertical drag scrolling on lists: this delays taps until release
+and takes over vertical drags after eight points. Leave it off for custom
+drag controls. The RPM template assumes MIT-licensed application code and
+empty Aurora permissions; review these before distributing your own app.
+
+`examples/aurora/workout` uses the launcher name **Workout Native** and
+stores `~/.local/share/ru.kotdath/workoutnative/workout.json` separately
+from the older Qt app. It preserves the JSON format without importing
+existing records. An unreadable file blocks edits; failed writes can be
+retried from the app.
+
 ## Host tests
 
 Use Blood 0.0.22, CMake 3.18+, Clang, wayland-scanner and development files

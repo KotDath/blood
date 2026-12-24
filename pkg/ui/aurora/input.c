@@ -84,6 +84,36 @@ int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev, uint8
     return 0;
 }
 
+// Opt-in for touch-first lists. Keep the wheel target at the initial hit
+// even if the finger passes over a toolbar. Horizontal drags select text.
+static void gesture(AuroraInput *in, int kind, int32_t x, int32_t y) {
+#ifdef AURORA_SWIPE
+    if (kind == DOWN) {
+        in->start_x = x;
+        in->start_y = in->last_y = y;
+        in->pending_tap = true;
+        in->scrolling = false;
+        return;
+    }
+    if (in->pending_tap) {
+        int dx = abs(x - in->start_x), dy = abs(y - in->start_y);
+        if (kind == MOVE && dx < 128 && dy < 128) return;
+        in->pending_tap = false;
+        in->scrolling = dy >= 128 && dy > dx;
+        input_push(in, in->scrolling ? MOVE : DOWN, in->start_x, in->start_y);
+    }
+    if (in->scrolling) {
+        int delta = y - in->last_y;
+        in->last_y = y;
+        unsigned tail = (in->head + in->length + 31) % 32;
+        if (in->length && in->queue[tail].kind == 6) in->queue[tail].b += delta;
+        else if (delta) input_push(in, 6, 0, delta);
+        return;
+    }
+#endif
+    input_push(in, kind, x, y);
+}
+
 static void down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
                  struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
     (void)touch; (void)serial; (void)time;
@@ -94,7 +124,7 @@ static void down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t t
     in->touching = true;
     in->tx = coord(in,x);
     in->ty = coord(in,y);
-    input_push(in, DOWN, in->tx, in->ty);
+    gesture(in, DOWN, in->tx, in->ty);
 }
 
 static void motion(void *data, struct wl_touch *touch, uint32_t time,
@@ -104,7 +134,7 @@ static void motion(void *data, struct wl_touch *touch, uint32_t time,
     if (!in->touching || in->finger != id) return;
     in->tx = coord(in,x);
     in->ty = coord(in,y);
-    input_push(in, MOVE, in->tx, in->ty);
+    gesture(in, MOVE, in->tx, in->ty);
 }
 
 static void up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time, int32_t id) {
@@ -112,7 +142,7 @@ static void up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t tim
     AuroraInput *in = data;
     if (!in->touching || in->finger != id) return;
     in->touching = false;
-    input_push(in, UP, in->tx, in->ty);
+    gesture(in, UP, in->tx, in->ty);
 }
 
 static void cancel(void *data, struct wl_touch *touch) {
@@ -145,7 +175,10 @@ static void pointer_move(void *data, struct wl_pointer *p, uint32_t time, wl_fix
     AuroraInput *in = data;
     in->px = coord(in,x);
     in->py = coord(in,y);
-    if (in->inside && !in->touching) input_push(in, MOVE, in->px, in->py);
+    if (in->inside && !in->touching) {
+        if (in->pressed) gesture(in, MOVE, in->px, in->py);
+        else input_push(in, MOVE, in->px, in->py);
+    }
 }
 
 static void button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
@@ -155,7 +188,7 @@ static void button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t t
     if (!in->inside || in->touching || code != 0x110) return; // BTN_LEFT
     in->pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
     in->selection_serial = serial;
-    input_push(in, in->pressed ? DOWN : UP, in->px, in->py);
+    gesture(in, in->pressed ? DOWN : UP, in->px, in->py);
 }
 
 static void axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t dir, wl_fixed_t v) {

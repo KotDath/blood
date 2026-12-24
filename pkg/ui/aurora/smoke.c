@@ -6,7 +6,7 @@
 #include <wayland-egl.h>
 #include <stdio.h>
 #include <string.h>
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
 #include "input.h"
 #include "wake.h"
 #include "../ui_ime.h"
@@ -29,14 +29,14 @@ typedef struct {
     struct wl_shell_surface *role;
     struct wl_egl_window *window;
     int width, height;
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     AuroraInput input;
     AuroraClipboard clipboard;
     float zoom;
     float requested_width, requested_height;
     bool hidden, light;
     bool showcase, offscreen, readback;
-    bool motion, started, moved, settled;
+    bool counter, motion, started, moved, settled;
     GLuint fbo, color;
     int frame_width, frame_height;
     unsigned frames;
@@ -60,7 +60,7 @@ static void global(void *data, struct wl_registry *reg, uint32_t id,
         w->compositor = wl_registry_bind(reg, id, &wl_compositor_interface, 1);
     if (!strcmp(name, "wl_shell") && !w->shell)
         w->shell = wl_registry_bind(reg, id, &wl_shell_interface, 1);
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     if (!w->scripted && !strcmp(name, "wl_seat") && !w->input.seat)
         input_bind(&w->input, reg, id, version);
     if (!w->scripted && !strcmp(name, "wl_data_device_manager") && !w->clipboard.manager)
@@ -81,7 +81,7 @@ static void ping(void *data, struct wl_shell_surface *role, uint32_t serial) {
     wl_shell_surface_pong(role, serial);
 }
 
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
 static void resize_scene(Window *w) {
     float short_side=fminf(w->width,w->height);
     w->input.scale=w->scripted ? 2.f : fminf(3.f,fmaxf(1.f,short_side/360.f))*w->zoom;
@@ -102,7 +102,7 @@ static void configure(void *data, struct wl_shell_surface *role, uint32_t edges,
     w->height = height;
     if (w->window) {
         wl_egl_window_resize(w->window, width, height, 0, 0);
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
         if (!w->scripted) resize_scene(w);
 #endif
     }
@@ -112,7 +112,7 @@ static void popup_done(void *data, struct wl_shell_surface *role) {
     (void)data; (void)role;
 }
 
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
 static void visibility(void *data, struct qt_extended_surface *surface, int32_t state) {
     (void)surface;
     Window *w = data;
@@ -142,20 +142,20 @@ static bool open_window(Window *w) {
         wl_display_roundtrip(w->display) < 0 || !w->compositor || !w->shell) return false;
     w->surface = wl_compositor_create_surface(w->compositor);
     if (!w->surface) return false;
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     w->input.surface = w->surface;
     ime_open(&w->input);
     clipboard_open(&w->clipboard,w->input.seat);
 #endif
     w->role = wl_shell_get_shell_surface(w->shell, w->surface);
     if (!w->role || wl_shell_surface_add_listener(w->role, &events, w) < 0) return false;
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     wl_shell_surface_set_class(w->role, AURORA_APP_ID);
 #else
     wl_shell_surface_set_title(w->role, "Blood renderer test");
 #endif
     wl_shell_surface_set_maximized(w->role, NULL);
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     if (w->extension) {
         static const struct qt_extended_surface_listener listener = {visibility, property, close_requested};
         w->extended = qt_surface_extension_get_extended_surface(w->extension, w->surface);
@@ -168,7 +168,7 @@ static bool open_window(Window *w) {
 }
 
 static void close_window(Window *w) {
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     clipboard_close(&w->clipboard);
     input_close(&w->input);
     if (w->extended) qt_extended_surface_destroy(w->extended);
@@ -183,7 +183,7 @@ static void close_window(Window *w) {
     if (w->display) wl_display_disconnect(w->display);
 }
 
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
 extern uint8_t AURORA_ENTRY(float width, float height);
 static _Thread_local Window *active;
 static const char sample[] = "Привет";
@@ -343,7 +343,7 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t c
         if (step==1 || step==2) input_push(&w->input,step+3,110*16,182*16);
         if (step==5 || step==6) input_push(&w->input,step-1,720*16,158*16);
         if (step>65 || w->settled) input_push(&w->input,10,0,0);
-    } else if (w->scripted && w->showcase) {
+    } else if (w->scripted && !w->counter) {
         if (++w->step>6) input_push(&w->input,10,0,0);
     } else if (w->scripted && !w->failed) {
         int step = w->step++;
@@ -361,7 +361,7 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t c
     if (!w->failed && input_next(&w->input, w->display, next, w->payload, sizeof w->payload, deadline)<0)
         w->failed=true;
     if (w->failed) *next=(HostEvent){.kind=10,.t_ns=input_now()};
-    if (w->scripted && !w->showcase && !w->motion && w->step==7 && (next->kind!=1 || next->t_ns<deadline)) w->failed=true;
+    if (w->scripted && w->counter && w->step==7 && (next->kind!=1 || next->t_ns<deadline)) w->failed=true;
     w->payload_len=next->kind==16 ? (uint32_t)next->a : next->kind==15 ? next->mods : 0;
     return 1;
 }
@@ -488,7 +488,7 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
             if (w->moved && fabsf(center-0.875f)<0.02f && fabsf((float)total/span-0.25f)<0.03f)
                 w->settled=true;
         }
-    } else if (w->scripted && !w->showcase && !w->motion) {
+    } else if (w->scripted && w->counter) {
         // The top segment is lit for zero, dark for one. The right stays lit.
         GLubyte top[4], right[4];
         glReadPixels(w->width / 2, w->height - 89, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
@@ -636,12 +636,15 @@ static bool frame(AuroraQuads *q, int width, int height) {
 #endif
 
 int main(int argc, char **argv) {
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     bool live = argc == 1 || (argc == 2 && !strcmp(argv[1], "--wayland-test"));
     if (!live && (argc != 2 || strcmp(argv[1], "--test"))) return 2;
     Window w = {.width = 720, .height = 1600, .scripted = argc == 2, .zoom=1, .input.scale=2};
 #ifdef AURORA_SHOWCASE
     w.showcase=true;
+#endif
+#ifdef AURORA_COUNTER_TEST
+    w.counter=true;
 #endif
 #ifdef AURORA_MOTION
     w.motion=true;
@@ -673,7 +676,7 @@ int main(int argc, char **argv) {
     CHECK(eglChooseConfig(d, attrs, &cfg, 1, &n) && n == 1);
     ctx = eglCreateContext(d, cfg, EGL_NO_CONTEXT, version);
     CHECK(ctx != EGL_NO_CONTEXT);
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     // Blood supplies linear premultiplied color. Request hardware sRGB
     // encoding after blending, leaving offscreen readback in linear RGBA.
     const char *extensions=eglQueryString(d,EGL_EXTENSIONS);
@@ -690,7 +693,7 @@ int main(int argc, char **argv) {
     CHECK(eglMakeCurrent(d, surface, surface, ctx));
     printf("%s / %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
     CHECK(aurora_quads_init(&q));
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     w.renderer = &q;
     w.text = aurora_text_init();
     CHECK(w.text);
@@ -707,9 +710,12 @@ int main(int argc, char **argv) {
     } else if (w.scripted && w.showcase) {
         CHECK(w.readback && w.frames>=2);
         printf("PASS ui.smoke: offscreen BGRA readback and %u live frames\n",w.frames);
-    } else if (w.scripted) {
+    } else if (w.scripted && w.counter) {
         CHECK(w.seen_zero && w.seen_one && w.committed);
         puts("PASS Blood counter: 0 -> 1, Cyrillic label, field focus and commit");
+    } else if (w.scripted) {
+        CHECK(w.frames>0);
+        printf("PASS %s: %u frames\n",AURORA_APP_ID,w.frames);
     }
 #else
     for (int i = 0; i < (live ? 3 : 1); ++i) {
@@ -723,7 +729,7 @@ int main(int argc, char **argv) {
 #endif
     status = 0;
 done:
-#ifdef AURORA_COUNTER
+#ifdef AURORA_APP
     if (w.fbo) glDeleteFramebuffers(1,&w.fbo);
     if (w.color) glDeleteRenderbuffers(1,&w.color);
     aurora_text_destroy(w.text);

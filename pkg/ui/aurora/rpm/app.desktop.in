@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=@title@
+Exec=@id@
+Icon=@id@
+X-Nemo-Application-Type=generic
+
+[X-Application]
+OrganizationName=@org@
+ApplicationName=@name@
+Permissions=

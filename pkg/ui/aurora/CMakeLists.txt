@@ -86,7 +86,7 @@ add_protocol(surface "${CMAKE_CURRENT_SOURCE_DIR}/surface.xml")
 set_target_properties(${PROJECT_NAME} PROPERTIES BUILD_WITH_INSTALL_RPATH YES
     INSTALL_RPATH "/usr/share/${PROJECT_NAME}/lib")
 target_link_options(${PROJECT_NAME} PRIVATE -Wl,--disable-new-dtags)
-target_compile_definitions(${PROJECT_NAME} PRIVATE AURORA_COUNTER AURORA_ENTRY=${AURORA_ENTRY}
+target_compile_definitions(${PROJECT_NAME} PRIVATE AURORA_APP AURORA_ENTRY=${AURORA_ENTRY}
     AURORA_APP_ID="${PROJECT_NAME}")
 target_include_directories(${PROJECT_NAME} PRIVATE "${HB_INCLUDE}" "${XKB_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Werror)
@@ -104,7 +104,11 @@ target_compile_options(aurora-render-test PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(aurora-render-test PRIVATE EGL GLESv2 wayland-egl wayland-client)
 add_test(NAME renderer COMMAND aurora-render-test)
 set_tests_properties(renderer PROPERTIES ENVIRONMENT "EGL_PLATFORM=surfaceless" TIMEOUT 20)
+if(AURORA_SWIPE)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE AURORA_SWIPE)
+endif()
 if(AURORA_ENTRY STREQUAL "blood_aurora_counter")
+    target_compile_definitions(${PROJECT_NAME} PRIVATE AURORA_COUNTER_TEST)
     add_test(NAME counter COMMAND ${PROJECT_NAME} --test)
     set_tests_properties(counter PROPERTIES ENVIRONMENT "EGL_PLATFORM=surfaceless" TIMEOUT 20)
 elseif(AURORA_ENTRY STREQUAL "blood_aurora_showcase")
@@ -115,14 +119,18 @@ elseif(AURORA_ENTRY STREQUAL "blood_aurora_motion")
     target_compile_definitions(${PROJECT_NAME} PRIVATE AURORA_MOTION)
     add_test(NAME motion COMMAND ${PROJECT_NAME} --test)
     set_tests_properties(motion PROPERTIES ENVIRONMENT "EGL_PLATFORM=surfaceless" TIMEOUT 20)
+else()
+    add_test(NAME application COMMAND ${PROJECT_NAME} --test)
+    set_tests_properties(application PROPERTIES ENVIRONMENT "EGL_PLATFORM=surfaceless" TIMEOUT 20)
 endif()
 if(AURORA_RPM)
     add_dependencies(${PROJECT_NAME} aurora-xkb)
     configure_file("../../../LICENSE" LICENSE COPYONLY)
-    configure_file("rpm/${PROJECT_NAME}.desktop" "${PROJECT_NAME}.desktop" COPYONLY)
+    set(AURORA_METADATA "${CMAKE_CURRENT_SOURCE_DIR}/rpm" CACHE PATH "Application RPM metadata")
+    configure_file("${AURORA_METADATA}/${PROJECT_NAME}.desktop" "${PROJECT_NAME}.desktop" COPYONLY)
     add_custom_target(rpm
         COMMAND rpmbuild -bb --target "${CMAKE_SYSTEM_PROCESSOR}" --define "_topdir ${CMAKE_BINARY_DIR}/rpm"
             --define "_sourcedir ${CMAKE_BINARY_DIR}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/rpm/${PROJECT_NAME}.spec"
+            "${AURORA_METADATA}/${PROJECT_NAME}.spec"
         DEPENDS ${PROJECT_NAME} VERBATIM)
 endif()
