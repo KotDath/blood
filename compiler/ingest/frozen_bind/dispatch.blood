@@ -236,17 +236,129 @@ priv fn fb_is_derive_stub_fault(bo: ParBindOut, fi: u64, k: u64, it_span: blood.
     false
 }
 
+/// Minimum faults and items in one file before indexing spans for `fb_diag_realm`.
+priv const FB_REALM_INDEX_MIN_FAULTS: u64 = 9
+priv const FB_REALM_INDEX_MIN_ITEMS: u64 = 17
+
+/// Per-file span and bound-item lookup index avoiding O(faults * items) scans in `fb_diag_realm`.
+priv struct FbFileRealmIndex {
+    priv item_by_span: Map<u64, u64>
+    priv sorted_disjoint: bool
+    priv bound_idxs: Set<u32>
+    priv prior_err_spans: Set<u64>
+}
+
+/// Pack a `TextSpan` (`u32`, `u32`) into a collision-free `u64` key.
+@inline
+priv fn fb_span_key(span: blood.TextSpan) -> u64 {
+    (span.lo.to_u64() << 32) | span.hi.to_u64()
+}
+
+/// Build a 1-element `FbFileRealmIndex` when a parsed file has enough faults and items.
+priv fn fb_file_realm_index_new(
+    bo: ParBindOut,
+    parsed: Option<blood.Surface>,
+) -> Vec<FbFileRealmIndex> {
+    let .Some(s) = parsed else { return [] }
+    if bo.faults.len() < FB_REALM_INDEX_MIN_FAULTS
+        || s.items.len() < FB_REALM_INDEX_MIN_ITEMS
+    {
+        return []
+    }
+    let item_by_span: Map<u64, u64> = Map.with_capacity(s.items.len())
+    let sorted_disjoint = true
+    let prev_hi: u32 = 0
+    for k in 0..s.items.len() {
+        let sp = s.items[k].span
+        if sp.hi < sp.lo || (k > 0 && sp.lo <= prev_hi) { sorted_disjoint = false }
+        prev_hi = sp.hi
+        let sk = fb_span_key(sp)
+        if !item_by_span.contains(sk) { item_by_span.insert(sk, k) }
+    }
+    let bound_idxs: Set<u32> = Set.with_capacity(bo.items.len())
+    for bi in 0..bo.items.len() {
+        let _ = bound_idxs.insert(bo.items[bi].item_idx)
+    }
+    [FbFileRealmIndex { item_by_span, sorted_disjoint, bound_idxs, prior_err_spans: Set.new() }]
+}
+
+/// Find the item enclosing `span` when `s.items` is strictly sorted and disjoint, else scan.
+priv fn fb_item_enclosing_fast(
+    s: blood.Surface,
+    idx: FbFileRealmIndex,
+    span: blood.TextSpan,
+) -> Option<u64> {
+    if span.lo == 0 && span.hi == 0 { return Option.None }
+    if span.hi < span.lo || !idx.sorted_disjoint {
+        for k in 0..s.items.len() {
+            if s.items[k].span.lo <= span.lo && span.hi <= s.items[k].span.hi {
+                return Option.Some(k)
+            }
+        }
+        return Option.None
+    }
+    let lo: u64 = 0
+    let hi = s.items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if s.items[mid].span.hi < span.lo {
+            lo = mid + 1
+        } else if span.hi < s.items[mid].span.lo {
+            hi = mid
+        } else if s.items[mid].span.lo <= span.lo && span.hi <= s.items[mid].span.hi {
+            return Option.Some(mid)
+        } else {
+            return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Record fault `f`'s span in `ridx[0].prior_err_spans` if it precedes derive claims.
+priv fn fb_file_realm_record_fault(mut ridx: Vec<FbFileRealmIndex>, f: LocatedFault) {
+    if ridx.len() == 0 { return }
+    for d in f.diags {
+        if d.code is blood.Code.InternalError || d.code is blood.Code.NotBuiltYet {
+            let _ = ridx[0].prior_err_spans.insert(fb_span_key(f.span))
+            return
+        }
+    }
+}
+
 /// Per-diagnostic `(lex, bind_ns)` realm context. Derive-stub faults and pre-`self_identity`
 /// `@derive` lookups use the lexical namespace alone; non-stub out-of-item or non-`Text` sites
 /// and unmatched parses/items fail closed to `(None, "")` so they are never conflated with root `""`.
-priv fn fb_diag_realm(bo: ParBindOut, fi: u64, parsed: Option<blood.Surface>, fault_span: blood.TextSpan, site: blood.Site) -> (Option<str>, str) {
+priv fn fb_diag_realm(
+    bo: ParBindOut,
+    fi: u64,
+    parsed: Option<blood.Surface>,
+    ridx: Vec<FbFileRealmIndex>,
+    fault_span: blood.TextSpan,
+    site: blood.Site,
+) -> (Option<str>, str) {
     match parsed {
         Option.Some(s) => {
-            match fb_item_for_fault(s, fault_span) {
+            let item_opt = if ridx.len() > 0 {
+                match ridx[0].item_by_span.get_cloned(fb_span_key(fault_span)) {
+                    .Some(k) => Option<u64>.Some(k)
+                    .None => fb_item_enclosing_fast(s, ridx[0], fault_span)
+                }
+            } else {
+                fb_item_for_fault(s, fault_span)
+            }
+            match item_opt {
                 Option.Some(k) => {
                     let it = s.items[k]
-                    let lex: str = if it.ns.len != 0 { it.ns.clone() } else { s.ns.clone() }
-                    if fb_is_derive_stub_fault(bo, fi, k, it.span) { return (Option.Some(lex), "") }
+                    let lex: str = if it.ns.len() != 0 { it.ns.clone() } else { s.ns.clone() }
+                    let is_stub = if ridx.len() > 0 {
+                        // Matches `fb_is_derive_stub_fault`, which returns false for k > u32.MAX.
+                        k <= std.u32.MAX.to_u64()
+                            && (ridx[0].bound_idxs.contains(k.to_u32())
+                                || ridx[0].prior_err_spans.contains(fb_span_key(it.span)))
+                    } else {
+                        fb_is_derive_stub_fault(bo, fi, k, it.span)
+                    }
+                    if is_stub { return (Option.Some(lex), "") }
                     match site {
                         blood.Site.Text { lo, hi } => {
                             if !(it.span.lo <= lo && hi <= it.span.hi) { return (Option.None, "") }
@@ -559,12 +671,16 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
     let has_tests = ix.test_lineages.len() > 0
     let has_privs = ix.privs.len() > 0 || ix.frozen.privs.slots.len() > 0
     let need_lex = has_privs
+    let keys = pub_by_name.keys_view()
+    let vals = pub_by_name.values_view()
+    let near_cache = blood.resolve.near_bound_cache_new()
     for i in 0..bound.len() {
         if !fb_file_has_unbound(bound[i]) { continue }
         let tb: u8 = if i < trusts.len { trusts[i] } else { 0u8 }
         let trust = fb_owner_trust(tb)
         let path = bound[i].path.clone()
         let parsed = fb_parse_unit_for_realm(units, i, trust, need_lex || (has_tests && path == ""))
+        let realm_idx = fb_file_realm_index_new(bound[i], parsed)
         let snippet_privs = if (has_tests || has_privs) && path == "" { fb_snippet_own_privs(parsed) } else { [] }
         for fi in 0..bound[i].faults.len() {
             for di in 0..bound[i].faults[fi].diags.len() {
@@ -610,7 +726,10 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                         }
                     }
                 }
-                let (lex, bind_ns) = fb_diag_realm(bound[i], fi, parsed, bound[i].faults[fi].span, bound[i].faults[fi].diags[di].site)
+                let (lex, bind_ns) = fb_diag_realm(
+                    bound[i], fi, parsed, realm_idx,
+                    bound[i].faults[fi].span, bound[i].faults[fi].diags[di].site,
+                )
                 if has_privs {
                     if fb_qualified_priv_msg(ix, pub_by_name, path, trust, lex, snippet_privs.view_of(), missed) is Option.Some(priv_msg) {
                         let msg = if has_dollar_note { "${priv_msg}; ${note}" } else { priv_msg }
@@ -637,12 +756,9 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                 if has_tests && dropped_existing {
                     fb_offer_visible_privates(mut acc, ix, path, trust, lex, snippet_privs.view_of())
                 }
-                let keys = pub_by_name.keys_view()
-                let vals = pub_by_name.values_view()
-                for ki in 0..keys.len {
-                    if has_tests && ix.test_lineages.contains(vals[ki]) { continue }
-                    blood.resolve.near_bound_offer(mut acc, keys[ki])
-                }
+                blood.resolve.near_bound_cache_offer(mut near_cache, keys, mut acc, { ki =>
+                    !has_tests || !ix.test_lineages.contains(vals[ki])
+                })
                 let near = blood.resolve.near_bound_finish(acc)
                 if near == "" {
                     if dropped_existing {
@@ -662,6 +778,7 @@ priv fn fb_enrich_unbound_entries(mut bound: Vec<ParBindOut>, units: UnitList, i
                     bound[i].faults[fi].diags[di].args[1] = blood.DiagArg.Word { text: msg }
                 }
             }
+            fb_file_realm_record_fault(mut realm_idx, bound[i].faults[fi])
         }
     }
 }

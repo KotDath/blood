@@ -1,0 +1,556 @@
+/// Exact leaf and recursive two-half one-edit index backing `NearBoundCache`.
+/// Stores only `u32` indices into the caller's `keys` slice (zero string copies during build)
+/// and caps total split-node entries to a linear multiple of distinct leaves.
+namespace blood.resolve
+
+/// One distinct candidate leaf with up to `NEAR_TOP_CAP` smallest unique displays per realm.
+@derive(Copy)
+priv struct LeafEntry {
+    priv leaf_key: u32
+    priv leaf_lo: u32
+    priv pub_top: [u32; 4]
+    priv rt_top: [u32; 4]
+    priv pub_len: u8
+    priv rt_len: u8
+}
+
+/// Lookup key for a lazily split oversized bucket at the root of `NearBoundIndex`.
+@derive(Copy, Eq, std.Hash)
+priv struct NearRootSubKey {
+    priv side: HalfSide
+    priv leaf_len: u32
+    priv bucket_hash: u64
+}
+
+/// Lookup key for a lazily split oversized child bucket inside `SplitNode`.
+@derive(Copy, Eq, std.Hash)
+priv struct NearChildSubKey {
+    priv side: HalfSide
+    priv bucket_hash: u64
+}
+
+/// Recursive two-half index over a slice `[b_lo..b_hi]` of same-length leaves in one bucket.
+priv struct SplitNode {
+    priv items: Vec<u32>
+    priv left_heads: Map<u64, u32>
+    priv left_next: Vec<u32>
+    priv right_heads: Map<u64, u32>
+    priv right_next: Vec<u32>
+    priv children: Map<NearChildSubKey, u32>
+}
+
+/// Exact leaf and two-half one-edit index storing only indices into the caller's `keys` slice.
+priv struct NearBoundIndex {
+    priv leaves: Vec<LeafEntry>
+    priv exact_heads: Map<u64, u32>
+    priv exact_next: Vec<u32>
+    priv left_heads: Map<u64, u32>
+    priv left_next: Vec<u32>
+    priv right_heads: Map<u64, u32>
+    priv right_next: Vec<u32>
+    priv root_subs: Map<NearRootSubKey, u32>
+    priv subs: Vec<SplitNode>
+    priv sub_items_used: u64
+    priv overflow: Vec<u32>
+    priv max_leaf_len: u64
+}
+
+/// Build `NearBoundIndex` over all keys admitted by `include`.
+priv fn near_index_build(
+    keys: [str],
+    scope: NearCacheScope,
+    fixed_path: str,
+    mut priv_by_path: Map<str, Vec<u32>>,
+    include: u64 -> bool,
+) -> NearBoundIndex {
+    if scope is .PerQuery { priv_by_path = Map.new() }
+    let n = keys.len()
+    let leaves: Vec<LeafEntry> = Vec.with_capacity(n)
+    let exact_heads: Map<u64, u32> = Map.with_capacity(n)
+    let exact_next: Vec<u32> = Vec.with_capacity(n)
+    let left_heads: Map<u64, u32> = Map.with_capacity(n)
+    let left_next: Vec<u32> = Vec.with_capacity(n)
+    let right_heads: Map<u64, u32> = Map.with_capacity(n)
+    let right_next: Vec<u32> = Vec.with_capacity(n)
+    let overflow: Vec<u32> = []
+    let max_leaf_len: u64 = 0
+    for ki in 0..n {
+        if !include(ki) { continue }
+        let key = keys[ki]
+        let is_priv = blood.ingest.vis_is_private(key)
+        if scope is .PerQuery && is_priv {
+            near_record_priv_key(mut priv_by_path, key, ki.to_u32())
+            continue
+        }
+        let label_lo: u64 = if is_priv {
+            if !near_in_scope_path(fixed_path, key) { continue }
+            let bytes: [u8] = key
+            let .Some((_, colon)) = blood.ingest.vis_bytes_split(bytes, 0, key.len()) else {
+                continue
+            }
+            colon + 1
+        } else {
+            0
+        }
+        if key.len() >= NEAR_NONE.to_u64() {
+            overflow.push(ki.to_u32())
+            continue
+        }
+        let label = key[label_lo..key.len()]
+        let leaf_lo = label_lo + near_label_leaf_start(label)
+        let leaf = key[leaf_lo..key.len()]
+        let lb = leaf.len()
+        let is_rt = near_label_is_std_rt(label)
+        let shape = if !is_priv && !label.contains("\n") {
+            KeyShape.Plain
+        } else {
+            KeyShape.Encoded
+        }
+        let lb_bytes: [u8] = leaf
+        let eh = near_hash_bytes(0, lb, lb_bytes)
+        if near_find_leaf(leaves, keys, exact_heads, exact_next, eh, leaf) is .Some(lid) {
+            let entry = leaves[lid]
+            if is_rt {
+                entry.rt_len = near_top_insert(
+                    mut entry.rt_top, entry.rt_len, keys, ki.to_u32(), shape,
+                )
+            } else {
+                entry.pub_len = near_top_insert(
+                    mut entry.pub_top, entry.pub_len, keys, ki.to_u32(), shape,
+                )
+            }
+            leaves[lid] = entry
+            continue
+        }
+        let lid = leaves.len().to_u32()
+        let empty_top: [u32; 4] = [NEAR_NONE; 4]
+        let entry = LeafEntry {
+            leaf_key: ki.to_u32(),
+            leaf_lo: leaf_lo.to_u32(),
+            pub_top: empty_top,
+            rt_top: empty_top,
+            pub_len: 0,
+            rt_len: 0,
+        }
+        if is_rt {
+            entry.rt_top[0] = ki.to_u32()
+            entry.rt_len = 1
+        } else {
+            entry.pub_top[0] = ki.to_u32()
+            entry.pub_len = 1
+        }
+        leaves.push(entry)
+        if lb > max_leaf_len { max_leaf_len = lb }
+        near_bucket_push(mut exact_heads, mut exact_next, eh, lid)
+        let mid = lb / 2
+        let lh = near_hash_bytes(1, lb, lb_bytes[0..mid])
+        let rh = near_hash_bytes(2, lb, lb_bytes[mid..lb])
+        near_bucket_push(mut left_heads, mut left_next, lh, lid)
+        near_bucket_push(mut right_heads, mut right_next, rh, lid)
+    }
+    NearBoundIndex {
+        leaves,
+        exact_heads,
+        exact_next,
+        left_heads,
+        left_next,
+        right_heads,
+        right_next,
+        root_subs: Map.new(),
+        subs: [],
+        sub_items_used: 0,
+        overflow,
+        max_leaf_len,
+    }
+}
+
+/// Find the existing `leaves` index matching `leaf` in the exact hash chain for `eh`.
+priv fn near_find_leaf(
+    leaves: Vec<LeafEntry>,
+    keys: [str],
+    exact_heads: Map<u64, u32>,
+    exact_next: Vec<u32>,
+    eh: u64,
+    leaf: str,
+) -> Option<u64> {
+    let .Some(head) = exact_heads.get_cloned(eh) else { return Option.None }
+    let cur = head
+    while cur != NEAR_NONE {
+        let idx = cur.to_u64()
+        let entry = leaves[idx]
+        let key = keys[entry.leaf_key.to_u64()]
+        if key[entry.leaf_lo.to_u64()..key.len()] == leaf { return Option.Some(idx) }
+        cur = exact_next[idx]
+    }
+    Option.None
+}
+
+/// Insert `slot` at the head of the intrusive bucket chain for `key`.
+priv fn near_bucket_push(mut heads: Map<u64, u32>, mut next: Vec<u32>, key: u64, slot: u32) {
+    if heads.index_of_opt(key) is .Some(pos) {
+        let vals = heads.values_view_mut()
+        let prev = vals[pos]
+        vals[pos] = slot
+        next.push(prev)
+    } else {
+        next.push(NEAR_NONE)
+        heads.insert(key, slot)
+    }
+}
+
+/// Insert `ki` into sorted unique `top[0..count]` (at most `NEAR_TOP_CAP`), returning new count.
+priv fn near_top_insert(
+    mut top: [u32; 4],
+    count: u8,
+    keys: [str],
+    ki: u32,
+    shape: KeyShape,
+) -> u8 {
+    let a = keys[ki.to_u64()]
+    let len = count.to_u64()
+    let a_disp = if shape is .Encoded && len > 0 { near_display_name(a) } else { "" }
+    let pos: u64 = 0
+    while pos < len {
+        let b = keys[top[pos].to_u64()]
+        let ord = if shape is .Plain && !blood.ingest.vis_is_private(b) && !b.contains("\n") {
+            a.cmp(b)
+        } else {
+            let lhs = if shape is .Encoded { a_disp } else { a }
+            lhs.cmp(near_display_name(b))
+        }
+        match ord {
+            .Equal => return count
+            .Less => break
+            .Greater => pos += 1
+        }
+    }
+    if pos >= NEAR_TOP_CAP { return count }
+    let new_len = if len < NEAR_TOP_CAP { len + 1 } else { NEAR_TOP_CAP }
+    let j = new_len - 1
+    while j > pos {
+        top[j] = top[j - 1]
+        j -= 1
+    }
+    top[pos] = ki
+    new_len.to_u8()
+}
+
+/// Whether `idx` still has room within its linear split-node item budget for `add` entries.
+@inline
+priv fn near_can_alloc_split(idx: NearBoundIndex, add: u64) -> bool {
+    if idx.subs.len() >= NEAR_NONE.to_u64() { return false }
+    let scaled = idx.leaves.len() * NEAR_SUB_ITEMS_FACTOR
+    let budget = if scaled > NEAR_SUB_ITEMS_FLOOR { scaled } else { NEAR_SUB_ITEMS_FLOOR }
+    add <= budget && idx.sub_items_used <= budget - add
+}
+
+/// Offer all exact or one-edit matches for `acc` stored in `idx`.
+priv fn near_index_offer(mut idx: NearBoundIndex, keys: [str], mut acc: NearBound) {
+    let ab: [u8] = acc.leaf
+    let la = ab.len()
+    if la <= idx.max_leaf_len {
+        let eh = near_hash_bytes(0, la, ab)
+        if near_find_leaf(idx.leaves, keys, idx.exact_heads, idx.exact_next, eh, acc.leaf)
+            is .Some(lid)
+        {
+            near_offer_leaf(keys, idx.leaves[lid], mut acc)
+        }
+    }
+    for ki in idx.overflow { near_bound_offer(mut acc, keys[ki.to_u64()]) }
+    if acc.found.len() > 0 { return }
+    if la >= 1 {
+        if la <= idx.max_leaf_len { near_probe_root_len(mut idx, keys, ab, la, mut acc) }
+        if la == 1 {
+            let eh0 = near_hash_bytes(0, 0, ab[0..0])
+            if near_find_leaf(idx.leaves, keys, idx.exact_heads, idx.exact_next, eh0, "")
+                is .Some(lid)
+            {
+                near_offer_leaf(keys, idx.leaves[lid], mut acc)
+            }
+        } else if la - 1 <= idx.max_leaf_len {
+            near_probe_root_len(mut idx, keys, ab, la - 1, mut acc)
+        }
+    }
+    if la < idx.max_leaf_len { near_probe_root_len(mut idx, keys, ab, la + 1, mut acc) }
+}
+
+/// Offer the stored top displays for one matched `LeafEntry` into `acc`.
+priv fn near_offer_leaf(keys: [str], entry: LeafEntry, mut acc: NearBound) {
+    for i in 0..entry.pub_len.to_u64() {
+        near_bound_offer(mut acc, keys[entry.pub_top[i].to_u64()])
+    }
+    if acc.std_rt is .Allow {
+        for i in 0..entry.rt_len.to_u64() {
+            near_bound_offer(mut acc, keys[entry.rt_top[i].to_u64()])
+        }
+    }
+}
+
+/// Starting offset of `ab`'s right-half probe matching `b[b_lo + sm..b_hi]` (`|sb - sa| <= 1`).
+@inline
+priv fn near_right_cut(a_lo: u64, sa: u64, sb: u64, sm: u64) -> u64 {
+    if sb == sa { a_lo + sm } else if sb + 1 == sa { a_lo + sm + 1 } else { a_lo + sm - 1 }
+}
+
+/// Probe `idx` for all one-edit neighbors of `ab` with exact byte length `lb >= 1`.
+priv fn near_probe_root_len(
+    mut idx: NearBoundIndex,
+    keys: [str],
+    ab: [u8],
+    lb: u64,
+    mut acc: NearBound,
+) {
+    let la = ab.len()
+    if lb == 1 {
+        let lh = near_hash_bytes(1, 1, ab[0..0])
+        near_probe_root_bucket(mut idx, keys, ab, 1, HalfSide.Left, lh, 0, la, 0, 1, mut acc)
+        return
+    }
+    let m = lb / 2
+    let r_cut = near_right_cut(0, la, lb, m)
+    let lh = near_hash_bytes(1, lb, ab[0..m])
+    let rh = near_hash_bytes(2, lb, ab[r_cut..la])
+    near_probe_root_bucket(mut idx, keys, ab, lb, HalfSide.Left, lh, m, la, m, lb, mut acc)
+    near_probe_root_bucket(mut idx, keys, ab, lb, HalfSide.Right, rh, 0, r_cut, 0, m, mut acc)
+    if lb == la && ab[m - 1] != ab[m] {
+        near_probe_exact_swap(idx, keys, ab, m - 1, mut acc)
+    }
+}
+
+/// Probe one root half-leaf bucket, lazily building a `SplitNode` when oversized and in budget.
+priv fn near_probe_root_bucket(
+    mut idx: NearBoundIndex,
+    keys: [str],
+    ab: [u8],
+    lb: u64,
+    side: HalfSide,
+    bh: u64,
+    a_lo: u64,
+    a_hi: u64,
+    b_lo: u64,
+    b_hi: u64,
+    mut acc: NearBound,
+) {
+    let head = match side {
+        .Left => idx.left_heads.get_cloned(bh)
+        .Right => idx.right_heads.get_cloned(bh)
+    }
+    let .Some(first) = head else { return }
+    let can_split = b_hi - b_lo >= 2 && lb < NEAR_NONE.to_u64()
+    if can_split {
+        let ck = NearRootSubKey { side, leaf_len: lb.to_u32(), bucket_hash: bh }
+        if idx.root_subs.get_cloned(ck) is .Some(node_id) {
+            near_probe_split_node(
+                mut idx, keys, node_id.to_u64(), ab, a_lo, a_hi, b_lo, b_hi, 1, mut acc,
+            )
+            return
+        }
+    }
+    let steps: u64 = 0
+    let cur = first
+    while cur != NEAR_NONE {
+        let lid = cur.to_u64()
+        let entry = idx.leaves[lid]
+        let key = keys[entry.leaf_key.to_u64()]
+        let leaf = key[entry.leaf_lo.to_u64()..key.len()]
+        if leaf.len() == lb && within_one_edit(leaf, acc.leaf) {
+            near_offer_leaf(keys, entry, mut acc)
+        }
+        steps += 1
+        cur = match side {
+            .Left => idx.left_next[lid]
+            .Right => idx.right_next[lid]
+        }
+    }
+    if can_split && steps > NEAR_SUB_BUCKET_MIN && near_can_alloc_split(idx, steps) {
+        let collected: Vec<u32> = Vec.with_capacity(steps)
+        let c2 = first
+        while c2 != NEAR_NONE {
+            let lid = c2.to_u64()
+            let entry = idx.leaves[lid]
+            let key = keys[entry.leaf_key.to_u64()]
+            if key.len() - entry.leaf_lo.to_u64() == lb { collected.push(c2) }
+            c2 = match side {
+                .Left => idx.left_next[lid]
+                .Right => idx.right_next[lid]
+            }
+        }
+        if collected.len() > NEAR_SUB_BUCKET_MIN {
+            idx.sub_items_used += collected.len()
+            let node = near_split_build(idx.leaves, keys, move collected, b_lo, b_hi)
+            let node_id = idx.subs.len().to_u32()
+            idx.subs.push(move node)
+            let ck = NearRootSubKey { side, leaf_len: lb.to_u32(), bucket_hash: bh }
+            idx.root_subs.insert(ck, node_id)
+        }
+    }
+}
+
+/// Build a `SplitNode` partitioning `items` on `[b_lo..b_hi]` at its midpoint.
+priv fn near_split_build(
+    leaves: Vec<LeafEntry>,
+    keys: [str],
+    move items: Vec<u32>,
+    b_lo: u64,
+    b_hi: u64,
+) -> SplitNode {
+    let n = items.len()
+    let sb = b_hi - b_lo
+    let mid = b_lo + sb / 2
+    let left_heads: Map<u64, u32> = Map.with_capacity(n)
+    let left_next: Vec<u32> = Vec.with_capacity(n)
+    let right_heads: Map<u64, u32> = Map.with_capacity(n)
+    let right_next: Vec<u32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let entry = leaves[items[i].to_u64()]
+        let key = keys[entry.leaf_key.to_u64()]
+        let lb_bytes: [u8] = key[entry.leaf_lo.to_u64()..key.len()]
+        let lh = near_hash_bytes(1, sb, lb_bytes[b_lo..mid])
+        let rh = near_hash_bytes(2, sb, lb_bytes[mid..b_hi])
+        near_bucket_push(mut left_heads, mut left_next, lh, i.to_u32())
+        near_bucket_push(mut right_heads, mut right_next, rh, i.to_u32())
+    }
+    SplitNode { items, left_heads, left_next, right_heads, right_next, children: Map.new() }
+}
+
+/// Probe `idx.subs[node_id]` matching `ab[a_lo..a_hi]` against candidate slice `[b_lo..b_hi]`.
+priv fn near_probe_split_node(
+    mut idx: NearBoundIndex,
+    keys: [str],
+    node_id: u64,
+    ab: [u8],
+    a_lo: u64,
+    a_hi: u64,
+    b_lo: u64,
+    b_hi: u64,
+    depth: u64,
+    mut acc: NearBound,
+) {
+    let sb = b_hi - b_lo
+    let sa = a_hi - a_lo
+    let sm = sb / 2
+    let r_cut = near_right_cut(a_lo, sa, sb, sm)
+    let lh = near_hash_bytes(1, sb, ab[a_lo..a_lo + sm])
+    let rh = near_hash_bytes(2, sb, ab[r_cut..a_hi])
+    near_probe_child(
+        mut idx, keys, node_id, ab, HalfSide.Left, lh,
+        a_lo + sm, a_hi, b_lo + sm, b_hi, depth, mut acc,
+    )
+    near_probe_child(
+        mut idx, keys, node_id, ab, HalfSide.Right, rh,
+        a_lo, r_cut, b_lo, b_lo + sm, depth, mut acc,
+    )
+    if sb == sa {
+        let swap_at = a_lo + sm - 1
+        if ab[swap_at] != ab[swap_at + 1] {
+            near_probe_exact_swap(idx, keys, ab, swap_at, mut acc)
+        }
+    }
+}
+
+/// Probe one bucket inside `idx.subs[node_id]`, splitting lazily when oversized and in budget.
+priv fn near_probe_child(
+    mut idx: NearBoundIndex,
+    keys: [str],
+    node_id: u64,
+    ab: [u8],
+    side: HalfSide,
+    bh: u64,
+    a_lo: u64,
+    a_hi: u64,
+    b_lo: u64,
+    b_hi: u64,
+    depth: u64,
+    mut acc: NearBound,
+) {
+    let head = match side {
+        .Left => idx.subs[node_id].left_heads.get_cloned(bh)
+        .Right => idx.subs[node_id].right_heads.get_cloned(bh)
+    }
+    let .Some(first) = head else { return }
+    let can_split = b_hi - b_lo >= 2 && depth < NEAR_MAX_SPLIT_DEPTH
+    if can_split {
+        let ck = NearChildSubKey { side, bucket_hash: bh }
+        if idx.subs[node_id].children.get_cloned(ck) is .Some(child_id) {
+            near_probe_split_node(
+                mut idx, keys, child_id.to_u64(), ab,
+                a_lo, a_hi, b_lo, b_hi, depth + 1, mut acc,
+            )
+            return
+        }
+    }
+    let steps: u64 = 0
+    let cur = first
+    while cur != NEAR_NONE {
+        let pos = cur.to_u64()
+        let lid = idx.subs[node_id].items[pos].to_u64()
+        let entry = idx.leaves[lid]
+        let key = keys[entry.leaf_key.to_u64()]
+        if within_one_edit(key[entry.leaf_lo.to_u64()..key.len()], acc.leaf) {
+            near_offer_leaf(keys, entry, mut acc)
+        }
+        steps += 1
+        cur = match side {
+            .Left => idx.subs[node_id].left_next[pos]
+            .Right => idx.subs[node_id].right_next[pos]
+        }
+    }
+    if can_split && steps > NEAR_SUB_BUCKET_MIN && near_can_alloc_split(idx, steps) {
+        let collected: Vec<u32> = Vec.with_capacity(steps)
+        let c2 = first
+        while c2 != NEAR_NONE {
+            let pos = c2.to_u64()
+            collected.push(idx.subs[node_id].items[pos])
+            c2 = match side {
+                .Left => idx.subs[node_id].left_next[pos]
+                .Right => idx.subs[node_id].right_next[pos]
+            }
+        }
+        idx.sub_items_used += collected.len()
+        let child = near_split_build(idx.leaves, keys, move collected, b_lo, b_hi)
+        let child_id = idx.subs.len().to_u32()
+        idx.subs.push(move child)
+        let ck = NearChildSubKey { side, bucket_hash: bh }
+        idx.subs[node_id].children.insert(ck, child_id)
+    }
+}
+
+/// Probe `idx.exact_heads` for the leaf equal to `ab` with adjacent bytes `(i, i + 1)` swapped.
+priv fn near_probe_exact_swap(
+    idx: NearBoundIndex,
+    keys: [str],
+    ab: [u8],
+    i: u64,
+    mut acc: NearBound,
+) {
+    let sh = near_hash_swapped(0, ab, i)
+    let .Some(head) = idx.exact_heads.get_cloned(sh) else { return }
+    let cur = head
+    while cur != NEAR_NONE {
+        let lid = cur.to_u64()
+        let entry = idx.leaves[lid]
+        let key = keys[entry.leaf_key.to_u64()]
+        let leaf = key[entry.leaf_lo.to_u64()..key.len()]
+        if leaf.len() == ab.len() && within_one_edit(leaf, acc.leaf) {
+            near_offer_leaf(keys, entry, mut acc)
+        }
+        cur = idx.exact_next[lid]
+    }
+}
+
+/// Streaming FNV-1a hash seeded with `(tag, full_len)` over raw bytes (safe mid-UTF-8).
+@inline
+priv fn near_hash_bytes(tag: u64, full_len: u64, bytes: [u8]) -> u64 {
+    let seed = std.hash.mix64(tag ^ full_len.wrapping_mul(NEAR_HASH_MIX))
+    std.hash.fnv1a_from(seed, bytes)
+}
+
+/// Same hash as `near_hash_bytes(tag, bytes.len(), swapped)` with bytes `(i, i + 1)` swapped.
+@inline
+priv fn near_hash_swapped(tag: u64, bytes: [u8], i: u64) -> u64 {
+    let seed = std.hash.mix64(tag ^ bytes.len().wrapping_mul(NEAR_HASH_MIX))
+    let h = std.hash.fnv1a_from(seed, bytes[0..i])
+    let pair: [u8; 2] = [bytes[i + 1], bytes[i]]
+    let h2 = std.hash.fnv1a_from(h, pair)
+    std.hash.fnv1a_from(h2, bytes[i + 2..bytes.len()])
+}
