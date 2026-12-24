@@ -2769,8 +2769,8 @@ static inline int bs_step_finish_locked(sqlite3_stmt *stmt, uint8_t prev_on, int
     return (int)rc;
 }
 
-static inline int32_t bs_step_armed_bas_locked(sqlite3_stmt *stmt, uint32_t *out_applied,
-                                               int *out_bad) {
+static inline int32_t bs_step_bas_locked(sqlite3_stmt *stmt, uint32_t *out_applied,
+                                         int *out_bad) {
     *out_applied = 0u;
     *out_bad = 0;
     if (BS_UNLIKELY(stmt->handle == 0)) return BSQLITE_MISUSE;
@@ -2808,7 +2808,7 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
         int32_t rc;
         if (stmt->meta_state != BS_META_CLEAN) {
             int bad = 0;
-            rc = bs_step_armed_bas_locked(stmt, &out_applied, &bad);
+            rc = bs_step_bas_locked(stmt, &out_applied, &bad);
             if (BS_UNLIKELY(bad != 0)) return bad;
         } else {
             rc = bsqlite_step(stmt->handle);
@@ -3031,7 +3031,7 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
         out_applied = 0u;
         if (stmt->meta_state != BS_META_CLEAN) {
             int bad = 0;
-            rc = bs_step_armed_bas_locked(stmt, &out_applied, &bad);
+            rc = bs_step_bas_locked(stmt, &out_applied, &bad);
             if (BS_UNLIKELY(bad != 0)) {
                 if (locked) (void)pthread_mutex_unlock(&db->db_mtx.mtx);
                 return bad;
@@ -3154,14 +3154,10 @@ BS_EXPORT int sqlite3_step(sqlite3_stmt *stmt) {
     }
     if (on == BS_ROW_ONE) {
         sqlite3 *db = stmt->db;
-        uint8_t dummy = 0u;
         uint32_t out_applied = 0u;
-        int32_t rc = bsqlite_bind_and_step(stmt->handle, BS_BAS_STEP, &dummy, 0u, &out_applied);
-        if (BS_UNLIKELY(rc != BSQLITE_TRAP &&
-                        (out_applied & (BS_BAS_OUT_APPLIED_MASK | BS_BAS_OUT_RESET_DONE)) != 0u)) {
-            bs_latch_rebound(stmt, out_applied);
-            return bs_step_one_bad(stmt, "invalid bind batch descriptor");
-        }
+        int bad = 0;
+        int32_t rc = bs_step_bas_locked(stmt, &out_applied, &bad);
+        if (BS_UNLIKELY(bad != 0)) return bad;
         if (BS_UNLIKELY(!stmt->readonly || stmt->ncol == 0)) db->write_epoch++;
         db->reset_epoch++;
         if (BS_LIKELY(rc >= BSQLITE_ROW)) {
@@ -3175,17 +3171,13 @@ BS_EXPORT int sqlite3_step(sqlite3_stmt *stmt) {
             }
             return ret;
         }
-        if (BS_UNLIKELY(rc == BSQLITE_OK)) {
-            bs_latch_rebound(stmt, out_applied);
-            return bs_step_one_bad(stmt, "invalid step result");
-        }
         return bs_step_err(stmt, rc);
     }
     uint32_t out_applied = 0u;
     int32_t rc;
     if (stmt->meta_state != BS_META_CLEAN) {
         int bad = 0;
-        rc = bs_step_armed_bas_locked(stmt, &out_applied, &bad);
+        rc = bs_step_bas_locked(stmt, &out_applied, &bad);
         if (BS_UNLIKELY(bad != 0)) return bad;
     } else {
         rc = bsqlite_step(stmt->handle);
