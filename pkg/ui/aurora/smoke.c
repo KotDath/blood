@@ -48,7 +48,8 @@ typedef struct {
     bool secondary;
     float opacity,radius;
     struct wl_output *output;
-    int output_transform;
+    int output_transform,mode_width,mode_height;
+    bool shell_configured;
     AuroraClipboard clipboard;
 #ifdef AURORA_NGF
     DBusConnection *feedback;
@@ -86,7 +87,7 @@ static void global(void *data, struct wl_registry *reg, uint32_t id,
     if (!strcmp(name, "wl_shell") && !w->shell)
         w->shell = wl_registry_bind(reg, id, &wl_shell_interface, 1);
 #ifdef AURORA_APP
-    if (!w->scripted && !strcmp(name,"wl_output") && !w->output && version>=2) {
+    if (!strcmp(name,"wl_output") && !w->output && version>=2) {
         w->output=wl_registry_bind(reg,id,&wl_output_interface,2);
         if (w->output) wl_output_add_listener(w->output,&output_events,w);
     }
@@ -142,6 +143,7 @@ static void configure(void *data, struct wl_shell_surface *role, uint32_t edges,
     Window *w = data;
     if (width <= 0 || height <= 0 || width>32768 || height>32768) return;
 #ifdef AURORA_APP
+    if (role) w->shell_configured=true;
     w->input.surface_w=width;
     w->input.surface_h=height;
     if (w->input.transform&1) { int tmp=width; width=height; height=tmp; }
@@ -175,17 +177,28 @@ static void output_done(void *data,struct wl_output *o) {
     (void)o;
     Window *w=data;
     AuroraInput *in=&w->input;
-    if (!w->surface || wl_proxy_get_version((struct wl_proxy *)w->surface)<2 ||
-        in->transform==w->output_transform) return;
+    if (!w->surface) return;
+    // Aurora can maximize without ever sending wl_shell_surface.configure.
+    // The output mode is unrotated; configure applies the buffer transform.
+    int width=w->shell_configured || !w->mode_width ? in->surface_w : w->mode_width;
+    int height=w->shell_configured || !w->mode_height ? in->surface_h : w->mode_height;
+    int transform=wl_proxy_get_version((struct wl_proxy *)w->surface)>=2?w->output_transform:0;
+    if (in->transform==transform && width==in->surface_w && height==in->surface_h) return;
     if (in->touching || in->pressed) input_push(in,12,0,0);
     input_reset(in);
     in->panel_y=in->panel_h=0;
-    in->transform=w->output_transform;
-    wl_surface_set_buffer_transform(w->surface,in->transform);
-    configure(w,w->role,0,in->surface_w,in->surface_h);
+    if (in->transform!=transform) {
+        in->transform=transform;
+        wl_surface_set_buffer_transform(w->surface,in->transform);
+    }
+    configure(w,NULL,0,width,height);
 }
 static void output_mode(void *d,struct wl_output *o,uint32_t f,int w,int h,int hz) {
-    (void)d;(void)o;(void)f;(void)w;(void)h;(void)hz;
+    (void)o;(void)hz;
+    if (!(f&WL_OUTPUT_MODE_CURRENT) || w<=0 || h<=0 || w>32768 || h>32768) return;
+    Window *window=d;
+    window->mode_width=w;
+    window->mode_height=h;
 }
 static void output_scale(void *d,struct wl_output *o,int n) { (void)d;(void)o;(void)n; }
 static const struct wl_output_listener output_events={
@@ -628,6 +641,7 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t c
     if (!live_host(host) || !next || !cap) return 0;
     Window *w=active;
     uint64_t deadline = input_now() + (wait > 2000 ? 2000 : wait)*1000000;
+    if (w->scripted && wait>16) deadline=input_now()+16000000;
     if (w->scripted && w->motion) {
         int step=w->step++;
         if (step==1 || step==2) input_push(&w->input,step+3,110*16,182*16);
@@ -731,6 +745,9 @@ uint64_t blood_ui_set_window_level(uint64_t h,uint64_t level) {
     if (level>1 || !live_host(h) || !active->extended) return 0;
     qt_extended_surface_set_window_flags(active->extended,level?2:0);
     return wl_display_flush(active->display)>=0 || errno==EAGAIN;
+}
+uint64_t blood_ui_aurora_primary(void) {
+    return windows[0] && windows[0]->opened ? windows[0]->handle : 0;
 }
 uint64_t blood_ui_aurora_effects(uint64_t host,uint64_t opacity_milli,uint64_t radius_pt) {
     if (!host && windows[0]) host=windows[0]->handle;
@@ -1072,10 +1089,36 @@ static bool mixed_text(AuroraText *text,int width,int height) {
 }
 #endif
 
+static bool benchmark(AuroraQuads *q,int width,int height,int batches) {
+    QuadInst tiles[256]={0};
+    const uint16_t white[]={0x3c00,0x3c00,0x3c00,0x3c00};
+    float dx=width/16.f,dy=height/16.f;
+    for (int i=0;i<256;i++) {
+        tiles[i].rect=(blood_f32x4){(i%16)*dx,(i/16)*dy,dx-1,dy-1};
+        memcpy(&tiles[i].fill,white,sizeof white);
+    }
+    glViewport(0,0,width,height);
+    for (int round=0;round<4;round++) {
+        struct timespec begin,end;
+        glClear(GL_COLOR_BUFFER_BIT);
+        glFinish();
+        clock_gettime(CLOCK_MONOTONIC,&begin);
+        for (int i=0;i<batches;i++)
+            if (!aurora_quads_draw(q,tiles,256,NULL,0,width,height,1)) return false;
+        glFinish();
+        clock_gettime(CLOCK_MONOTONIC,&end);
+        if (glGetError()) return false;
+        if (round) printf("%dx%d, 256 plain quads: %.2f us/batch\n",width,height,
+            ((end.tv_sec-begin.tv_sec)*1e6+(end.tv_nsec-begin.tv_nsec)/1e3)/batches);
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
 #ifdef AURORA_APP
     bool multi=argc==2 && (!strcmp(argv[1],"--windows") || !strcmp(argv[1],"--wayland-windows"));
-    bool live = argc == 1 || (argc == 2 && (!strcmp(argv[1], "--wayland-test") || !strcmp(argv[1],"--wayland-windows")));
+    bool bench=argc==2 && !strcmp(argv[1],"--wayland-bench");
+    bool live = bench || argc == 1 || (argc == 2 && (!strcmp(argv[1], "--wayland-test") || !strcmp(argv[1],"--wayland-windows")));
     if (!live && !multi && (argc != 2 || strcmp(argv[1], "--test"))) return 2;
     Window w = {.width = 720, .height = 1600, .scripted = argc == 2, .input.scale=2,
                 .input.zoom=1, .input.owner=&w, .input.viewport=resize_scene};
@@ -1136,6 +1179,18 @@ int main(int argc, char **argv) {
     CHECK(eglMakeCurrent(d, surface, surface, ctx));
     printf("%s / %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
     CHECK(aurora_quads_init(&q));
+    if (bench) {
+#ifdef AURORA_APP
+        printf("Mode %dx%d, transform %d, EGL buffer %dx%d\n",
+               w.mode_width,w.mode_height,w.input.transform,w.width,w.height);
+#endif
+        CHECK(benchmark(&q,128,128,500));
+#ifdef AURORA_APP
+        CHECK(benchmark(&q,w.width,w.height,32));
+        status=0;
+        goto done;
+#endif
+    }
 #ifdef AURORA_APP
     w.renderer = &q;
 #ifdef AURORA_MATERIALS
@@ -1182,25 +1237,6 @@ int main(int argc, char **argv) {
         printf("PASS %s: %u frames\n",AURORA_APP_ID,w.frames);
     }
 #else
-    if (bench) {
-        QuadInst tiles[256]={0};
-        const uint16_t white[]={0x3c00,0x3c00,0x3c00,0x3c00};
-        for (int i=0;i<256;i++) {
-            tiles[i].rect=(blood_f32x4){(i%16)*8,(i/16)*8,7,7};
-            memcpy(&tiles[i].fill,white,sizeof white);
-        }
-        glViewport(0,0,128,128);
-        for (int round=0;round<4;round++) {
-            struct timespec begin,end;
-            clock_gettime(CLOCK_MONOTONIC,&begin);
-            for (int i=0;i<500;i++)
-                CHECK(aurora_quads_draw(&q,tiles,256,NULL,0,128,128,1));
-            glFinish();
-            clock_gettime(CLOCK_MONOTONIC,&end);
-            if (round) printf("256 plain quads: %.2f us/batch\n",
-                ((end.tv_sec-begin.tv_sec)*1e6+(end.tv_nsec-begin.tv_nsec)/1e3)/500);
-        }
-    }
     for (int i = 0; i < (live ? 3 : 1); ++i) {
         CHECK(frame(&q, w.width, w.height));
         if (live) {

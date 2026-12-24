@@ -155,6 +155,11 @@ EGL_PLATFORM=surfaceless host/aurora-render-test --bench
 
 `--bench` measures 500 batches of 256 plain quads per sample after warmup,
 including a GPU synchronization per sample. It uses a 128×128 pbuffer.
+On the tablet, run the signed application's `--wayland-bench` from a
+developer shell with the same Wayland environment as `--wayland-test`.
+It prints the current mode, transform and buffer size, measures the 128×128
+viewport and repeats with 32 batches per sample at full buffer size. Times
+exclude swaps, compositor work, text and application updates.
 The `windows` test (`--windows` on a host, `--wayland-windows` on Aurora)
 opens two surfaces, switches EGL targets, checks independent event queues,
 closes the first, checks a PNG from the second and rejects stale handles
@@ -300,7 +305,8 @@ The host supports up to four standard maximized windows on the UI thread.
 They share one Wayland connection, clipboard and EGL context. Each has
 its own surface, renderer, text atlas and event queue. A blocking poll
 in a multi-window runner wakes for work on any open window. The compositor
-controls stacking and visibility. Two surfaces were tested on the emulator;
+controls stacking and visibility. Two surfaces were tested on the emulator
+and on KVADRA_T (Aurora 5.2.2.454, Mali-G610);
 there is no desktop-style placement or panel support.
 
 The host handles touch gestures or left mouse
@@ -311,7 +317,12 @@ the short edge divided by 360, clamped to 1–3, times the user zoom.
 Scale is reduced to fit larger requested logical sizes. Apps opening with
 the supplied dimensions reflow on rotation. The first Wayland output's
 normal and quarter-turn transforms drive buffer size, input and IME cursor
-coordinates (requires compositor v2). A docked bottom keyboard reduces
+coordinates (requires compositor v2). Until a shell configure event arrives,
+the current output mode sizes the maximized surface. Some tablet compositors
+never send an initial configure. The staged runner extends a 16 ms poll
+to 500 ms when the scene has no pending work, animation or timer. Wayland,
+event posts, FD watches, key repeat and scroll inertia can wake it earlier.
+A docked bottom keyboard reduces
 the logical viewport and visible display bounds. Floating panels and
 system cutouts have no automatic insets. The scripted counter test uses 2 px/pt.
 
@@ -346,9 +357,11 @@ the profile and device determine whether the user feels it.
 
 ### System dialogs and surface effects
 
-`core.cmake` adds three Aurora-only methods to the staged `ui.WindowHost`.
+`core.cmake` adds Aurora-only methods to the staged `ui.WindowHost`.
 See `examples/aurora/files` for the event loop and error handling.
 
+* `aurora_primary()` returns the primary window handle for `ui.run` or 0
+  when closed. Blood Files uses it for the **Test vibration** button.
 * `aurora_dialog(op, mut out)` requests an XDG FileChooser dialog: 0 opens
   a file, 1 selects a directory and 2 selects a save destination. No file
   is written. Only one request per UI thread may be active. A result of

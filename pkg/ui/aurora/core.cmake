@@ -30,12 +30,21 @@ function(insert_before file anchor code)
     if(first LESS 0 OR NOT first EQUAL last)
         message(FATAL_ERROR "Review Aurora IME hook in ${file}")
     endif()
-    string(REPLACE "${anchor}" "${code}\n${anchor}" src "${src}")
+    if("${ARGV3}" STREQUAL "REPLACE")
+        string(REPLACE "${anchor}" "${code}" src "${src}")
+    else()
+        string(REPLACE "${anchor}" "${code}\n${anchor}" src "${src}")
+    endif()
     file(WRITE "${path}" "${src}")
 endfunction()
+# ui.run otherwise polls at 16 ms even when there is no animation or timer.
+# Wayland, post_event, fd watches, scroll inertia and key repeat interrupt poll.
+insert_before(window/run.blood "                sh.poll_window(wait_ms, mut into, mut w, text)" [=[                let delay = if wait_ms == 16u64 && !w.wants_frame() { 500u64 } else { wait_ms }
+                sh.poll_window(delay, mut into, mut w, text)]=] REPLACE)
 insert_before(host/abi.blood "    fn set_ime_cursor(" [=[    fn aurora_surrounding(host: u64, text: [u8], caret: u64, anchor: u64) -> u64 = "blood_ui_aurora_surrounding"]=])
 insert_before(host/abi.blood "    fn set_ime_cursor(" [=[    fn aurora_dialog(op: u64, mut out: [u8]) -> i32 = "blood_ui_aurora_dialog"
     fn aurora_share(name: [u8], text: [u8]) -> u64 = "blood_ui_aurora_share"
+    fn aurora_primary() -> u64 = "blood_ui_aurora_primary"
     fn aurora_effects(host: u64, opacity_milli: u64, radius_pt: u64) -> u64 = "blood_ui_aurora_effects"]=])
 insert_before(window/run.blood "    sh.flush_with_anim(bytes," [=[    flush_ime(mut sh)
     ui.engine.aurora_sync_field(w, sh.core.host_handle())]=])

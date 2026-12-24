@@ -1,6 +1,6 @@
 namespace ui.aurora
 
-priv enum Msg { Open, Cancel, Folder, Up, Prev, Next, Pick { rev: u64, index: u64 }, System { mode: u64 }, Poll, Share, Effects }
+priv enum Msg { Open, Cancel, Folder, Up, Prev, Next, Pick { rev: u64, index: u64 }, System { mode: u64 }, Poll, Share, Effects, Haptic }
 priv struct App {
     picker: Picker
     selected: str = ""
@@ -51,16 +51,24 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                 }
             }
         } else {
-            v.text_box("selection", if s.selected.len > 0 { s.selected } else { "Nothing selected" }, .Fill, .Fixed(100.0), text)
-            button(mut v, "file", "Open file", .System { mode: 0 })
-            button(mut v, "folder", "Choose folder", .System { mode: 1 })
-            button(mut v, "save", "Choose save location", .System { mode: 2 })
-            button(mut v, "open", "Browse app files", .Open)
-            if s.selected.ends_with(".txt") {
-                button(mut v, "share", "Share text file", .Share)
+            let width = v.width().to_u64()
+            let height = v.height().to_u64()
+            v.text_box("viewport", "${width} × ${height} pt", .Fill, .Fixed(28.0), text)
+            v.scroll("tools", ui.Box.fill()) { v =>
+                v.col("controls", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { v =>
+                    v.text_box("selection", if s.selected.len > 0 { s.selected } else { "Nothing selected" }, .Fill, .Fixed(62.0), text)
+                    button(mut v, "file", "Open file", .System { mode: 0 })
+                    button(mut v, "folder", "Choose folder", .System { mode: 1 })
+                    button(mut v, "save", "Choose save location", .System { mode: 2 })
+                    button(mut v, "open", "Browse app files", .Open)
+                    if s.selected.ends_with(".txt") {
+                        button(mut v, "share", "Share text file", .Share)
+                    }
+                    button(mut v, "effects", if s.effects { "Restore opaque window" } else { "Rounded translucent window" }, .Effects)
+                    button(mut v, "haptic", "Test vibration", .Haptic)
+                    v.text_box("status", s.status, .Fill, .Fixed(90.0), text)
+                }
             }
-            button(mut v, "effects", if s.effects { "Restore opaque window" } else { "Rounded translucent window" }, .Effects)
-            v.text_box("status", s.status, .Fill, .Fixed(90.0), text)
         }
     }
 }
@@ -104,6 +112,10 @@ priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
                     } else { s.status = if n == 0 { "Cancelled" } else { "Cannot use selection" } }
                 }
             }
+        }
+        .Haptic => {
+            let h = ui.WindowHost.aurora_primary()
+            s.status = if ui.WindowHost.haptic(h, ui.HAPTIC_GENERIC.to_u64()) == 1 { "NGF accepted" } else { "Vibration unavailable" }
         }
         .Effects => {
             let alpha: u64 = if s.effects { 1000 } else { 820 }
