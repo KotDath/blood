@@ -440,92 +440,22 @@ priv fn checked_step_f64(d: f64, w: f64, edge: EdgeId) -> f64 fails { Error } {
 // Single-source and single-pair Dijkstra (u64, f64, and callback) and A*
 // ============================================================================
 
+/// Force-inlined into the three wrappers below so `{ w => w }` compiles with no indirect call
+/// while each wrapper stays a single shared body across directed and undirected graphs.
+@inline(always)
 @overflow(wrap)
-priv fn dijkstra_single_source_u64<G: WeightedAdj<u64>, P: PredecessorSink>(
+priv fn dijkstra_single_source_u64<E, G: WeightedAdj<E>, P: PredecessorSink>(
     g: G,
     start: NodeId,
     start_index: u64,
     mut predecessors: P,
+    weight_of: (view E) -> u64 from { weight_of },
 ) -> Vec<u64> fails { Error } {
     let n = g.node_count()
     let dist_vec = Vec.filled(n, U64_INF)
     let overflowed = OverflowSet.new()
     {
         let dist = dist_vec.slice_mut(0, n)
-        dist[start_index] = 0
-        let heap = MinHeap.with_capacity<u64>(clamp_heap_capacity(n, MAX_SSSP_HEAP_CAPACITY))
-        heap.push(0, start.raw)
-        while !heap.is_empty() {
-            let (d, u_raw) = heap.pop()
-            let u = u_raw.to_u64()
-            if d > dist[u] {
-                continue
-            }
-            let e = g.first_edge(u)
-            let end = g.edge_end(u)
-            while e != end {
-                let v_raw = g.edge_target(e)
-                let next = g.next_edge(e)
-                let w = g.edge_weight(e)
-                if w >= U64_INF - d {
-                    overflowed.record(dist, v_raw.to_u64())
-                } else {
-                    let nd = d + w
-                    let v = v_raw.to_u64()
-                    if nd < dist[v] {
-                        dist[v] = nd
-                        predecessors.record(v, u_raw)
-                        heap.push(nd, v_raw)
-                    }
-                }
-                e = next
-            }
-        }
-    }
-    overflowed.check(dist_vec.view_of())?
-    dist_vec
-}
-
-@inline
-priv fn dijkstra_distances_u64<G: WeightedAdj<u64>>(
-    g: G,
-    start: NodeId,
-) -> DistancesU64 fails { Error } {
-    let start_index = check_node(start, g.node_count())?
-    let predecessors = NoPredecessors {}
-    let dist = dijkstra_single_source_u64(g, start, start_index, mut predecessors)?
-    DistancesU64 { start, dist }
-}
-
-@inline
-priv fn dijkstra_paths_u64<G: WeightedAdj<u64>>(
-    g: G,
-    start: NodeId,
-) -> ShortestPathsU64 fails { Error } {
-    let n = g.node_count()
-    let start_index = check_node(start, n)?
-    let pred_vec = Vec.filled(n, NONE_IDX)
-    let dist = {
-        let predecessors = PredecessorTable { entries: pred_vec.slice_mut(0, n) }
-        dijkstra_single_source_u64(g, start, start_index, mut predecessors)?
-    }
-    ShortestPathsU64 { start, dist, pred: pred_vec }
-}
-
-@overflow(wrap)
-priv fn dijkstra_u64_by<E>(
-    g: LinkedWeightedAdj<E>,
-    start: NodeId,
-    weight_of: (view E) -> u64 from { weight_of },
-) -> ShortestPathsU64 fails { Error } {
-    let n = g.node_count()
-    let start_index = check_node(start, n)?
-    let dist_vec = Vec.filled(n, U64_INF)
-    let pred_vec = Vec.filled(n, NONE_IDX)
-    let overflowed = OverflowSet.new()
-    {
-        let dist = dist_vec.slice_mut(0, n)
-        let pred = pred_vec.slice_mut(0, n)
         dist[start_index] = 0
         let heap = MinHeap.with_capacity<u64>(clamp_heap_capacity(n, MAX_SSSP_HEAP_CAPACITY))
         heap.push(0, start.raw)
@@ -548,7 +478,7 @@ priv fn dijkstra_u64_by<E>(
                     let v = v_raw.to_u64()
                     if nd < dist[v] {
                         dist[v] = nd
-                        pred[v] = u_raw
+                        predecessors.record(v, u_raw)
                         heap.push(nd, v_raw)
                     }
                 }
@@ -557,7 +487,46 @@ priv fn dijkstra_u64_by<E>(
         }
     }
     overflowed.check(dist_vec.view_of())?
-    ShortestPathsU64 { start, dist: dist_vec, pred: pred_vec }
+    dist_vec
+}
+
+priv fn dijkstra_distances_u64<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+) -> DistancesU64 fails { Error } {
+    let start_index = check_node(start, g.node_count())?
+    let predecessors = NoPredecessors {}
+    let dist = dijkstra_single_source_u64(g, start, start_index, mut predecessors, { w => w })?
+    DistancesU64 { start, dist }
+}
+
+priv fn dijkstra_paths_u64<G: WeightedAdj<u64>>(
+    g: G,
+    start: NodeId,
+) -> ShortestPathsU64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let dist = {
+        let predecessors = PredecessorTable { entries: pred_vec.slice_mut(0, n) }
+        dijkstra_single_source_u64(g, start, start_index, mut predecessors, { w => w })?
+    }
+    ShortestPathsU64 { start, dist, pred: pred_vec }
+}
+
+priv fn dijkstra_u64_by<E>(
+    g: LinkedWeightedAdj<E>,
+    start: NodeId,
+    weight_of: (view E) -> u64 from { weight_of },
+) -> ShortestPathsU64 fails { Error } {
+    let n = g.node_count()
+    let start_index = check_node(start, n)?
+    let pred_vec = Vec.filled(n, NONE_IDX)
+    let dist = {
+        let predecessors = PredecessorTable { entries: pred_vec.slice_mut(0, n) }
+        dijkstra_single_source_u64(g, start, start_index, mut predecessors, weight_of)?
+    }
+    ShortestPathsU64 { start, dist, pred: pred_vec }
 }
 
 @overflow(wrap)
@@ -1080,6 +1049,7 @@ impl PredecessorLookup for SparseDistMap {
     }
 }
 
+/// Joins the forward path `start -> meet` with the backward predecessor chain `meet -> goal`.
 priv fn reconstruct_bidirectional<P: PredecessorLookup>(
     start: NodeId,
     goal: NodeId,
