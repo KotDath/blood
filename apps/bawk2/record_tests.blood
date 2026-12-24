@@ -1288,7 +1288,7 @@ test "single-byte and paragraph splits match scalar fields across SIMD boundarie
             let kmax: u64 = expected.len() + 1
             let sparse_steps: bool = layout == 1 && n > 65
             accept_borrowed_record_fast(mut rec, mut pool, 0, n, .SingleByte { sep: ',' })
-            for k in 1u64..=kmax {
+            for k in 1..=kmax {
                 let keep: bool = !sparse_steps || k == 1 || k == 2 || k == 31 || k == 32 || k == 33
                     || k == 63 || k == 64 || k == 65 || k == kmax - 2 || k == kmax - 1 || k == kmax
                 if keep {
@@ -1301,7 +1301,7 @@ test "single-byte and paragraph splits match scalar fields across SIMD boundarie
             }
 
             assert find_nth_field_byte(data, ',', 0) == (0, 0)
-            for k in 1u64..=kmax {
+            for k in 1..=kmax {
                 let got: (u64, u64) = find_nth_field_byte(data, ',', k)
                 if k <= expected.len() {
                     let want: FieldRef = expected[k - 1]
@@ -1344,7 +1344,7 @@ test "single-byte and paragraph splits match scalar fields across SIMD boundarie
 
             let kmax: u64 = expected.len() + 1
             accept_borrowed_record_fast(mut rec, mut pool, 0, n, .ParagraphByte { sep: ',' })
-            for k in 1u64..=kmax {
+            for k in 1..=kmax {
                 rec.ensure_field(k.to_u32(), data, mut re_cache, .Single)
                 let want_len: u64 = if k < expected.len() { k } else { expected.len() }
                 assert rec.fields.len() == want_len
