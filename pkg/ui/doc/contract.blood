@@ -50,6 +50,16 @@ pub fn Document.new(move text: str, limit: HistoryLimit) -> Document {
 @inline
 pub fn Document.rev(doc: Document) -> u64 { doc.rev }
 
+/// Read the current text without allocating a snapshot.
+pub fn Document.with_text(doc: Document, read: |str| -> ()) {
+    read(doc.text)
+}
+
+/// Snap a byte position to a grapheme boundary in the current revision.
+pub fn Document.boundary(doc: Document, at: u64, edge: Edge) -> u64 {
+    snap(doc.text, at, edge)
+}
+
 /// Number of undo entries currently retained after edit-count and byte-cap trimming.
 @inline
 pub fn Document.undo_len(doc: Document) -> u64 { doc.history.undo_len() }

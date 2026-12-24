@@ -168,6 +168,8 @@ pub struct KittyStack {
     priv len: u8,
 }
 
+pub fn KittyStack.depth(s: KittyStack) -> u8 { s.len }
+
 @inline(always)
 pub fn KittyStack.new() -> KittyStack {
     KittyStack {
