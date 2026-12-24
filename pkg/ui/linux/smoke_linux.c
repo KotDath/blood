@@ -505,11 +505,16 @@ int main(int argc, char **argv) {
 
     unsigned passes = 0;
     if (!blood_linux_post_next(host, count_pass, &passes)) return 2;
-    static const char family[] = "DejaVu Serif";
+    const char *family = "DejaVu Serif";
     const char *file = "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf";
     if (access(file, R_OK) != 0) file = "/usr/share/fonts/TTF/DejaVuSansMono-Bold.ttf";
+    // Fedora's default installation ships Noto instead of DejaVu.
+    if (access(file, R_OK) != 0 && access("/usr/share/fonts/google-noto/NotoSansMono-Bold.ttf", R_OK) == 0) {
+        family = "Noto Serif";
+        file = "/usr/share/fonts/google-noto/NotoSansMono-Bold.ttf";
+    }
     static const char missing[] = "No Such Family Anywhere";
-    uint64_t fam_ok = blood_linux_font(host, 16, (const uint8_t *)family, sizeof(family) - 1, 2);
+    uint64_t fam_ok = blood_linux_font(host, 16, (const uint8_t *)family, strlen(family), 2);
     uint64_t file_ok = blood_linux_font(host, 17, (const uint8_t *)file, strlen(file), 0);
     uint64_t miss_ok = blood_linux_font(host, 18, (const uint8_t *)missing, sizeof(missing) - 1, 0);
 
