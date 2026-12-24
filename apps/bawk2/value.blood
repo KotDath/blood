@@ -330,11 +330,15 @@ pub fn StrPool.alloc_owned(mut p: StrPool, move b: std.bytes.Bytes) -> StrId fai
     }
 }
 
-/// Returns `true` when a buffer's capacity exceeds `STR_POOL_MAX_REUSE_CAP` and is
-/// disproportionate to `len`, so swapping it into a live `StrPool` slot would pin excess heap.
+priv const STR_POOL_MIN_CAP: u64 = 64
+
+/// Returns `true` when swapping a buffer of `(cap, len)` into a live `StrPool` slot would pin
+/// excess heap: `len <= cap / 2` above `STR_POOL_MIN_CAP`, or `cap > STR_POOL_MAX_REUSE_CAP`
+/// when `len <= STR_POOL_MAX_REUSE_CAP`.
 @inline
 priv fn str_buffer_is_oversized(cap: u64, len: u64) -> bool {
-    cap > STR_POOL_MAX_REUSE_CAP && (len <= STR_POOL_MAX_REUSE_CAP || len <= cap / 2)
+    cap > STR_POOL_MIN_CAP
+        && (len <= cap / 2 || (cap > STR_POOL_MAX_REUSE_CAP && len <= STR_POOL_MAX_REUSE_CAP))
 }
 
 /// Pops a free slot and marks it live (`refs = 1`, `hash = 0`). Requires `p.free_ids.len() > 0`.
@@ -359,12 +363,13 @@ pub fn StrPool.alloc_reuse_fast(mut p: StrPool, bytes: [u8]) -> Option<StrId> {
     .Some(StrId.from_dyn(slot))
 }
 
-/// Fast non-failing, non-growing swap of `buf` into a pooled free slot (or `STR_EMPTY` when empty).
-/// Returns `.None` when `buf` exceeds `MAX_STR_BYTES`, is oversized for its length, or `free_ids`
-/// is empty. On a non-empty `.Some`, `buf` receives the cleared pooled buffer
-/// (`cap <= STR_POOL_MAX_REUSE_CAP`).
+/// Non-failing, non-growing swap of `buf` into a pooled free slot.
+/// When `buf` is empty, returns `.Some(STR_EMPTY)` and leaves `buf` untouched.
+/// For non-empty `buf`, returns `.None` when `buf` exceeds `MAX_STR_BYTES`, is oversized
+/// for its length, or `free_ids` is empty; otherwise swaps `buf` with a cleared pooled
+/// buffer (`cap <= STR_POOL_MAX_REUSE_CAP`) and returns its `StrId`.
 @inline
-pub fn StrPool.alloc_swap_fast(mut p: StrPool, mut buf: std.bytes.Bytes) -> Option<StrId> {
+pub fn StrPool.try_alloc_swap(mut p: StrPool, mut buf: std.bytes.Bytes) -> Option<StrId> {
     let len: u64 = buf.len()
     if len == 0 { return .Some(STR_EMPTY) }
     if len > MAX_STR_BYTES || str_buffer_is_oversized(buf.cap(), len) || p.free_ids.len() == 0 {
@@ -386,7 +391,7 @@ pub fn StrPool.alloc_bytes(mut p: StrPool, bytes: [u8]) -> StrId fails { Runtime
             if len >= STR_MAX_DYN_ID.to_u64() {
                 fail RuntimeError { msg: "string pool exhausted" }
             }
-            let cap: u64 = if bytes.len < 64 { 64 } else { bytes.len }
+            let cap: u64 = if bytes.len() < STR_POOL_MIN_CAP { STR_POOL_MIN_CAP } else { bytes.len() }
             let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap)
             b.push_bytes(bytes)
             p.ensure_free_cap(len + 1)

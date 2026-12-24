@@ -495,17 +495,22 @@ priv fn vm_op_sub_op_slow(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, fl
 }
 
 @derive(Copy)
-priv enum SubFieldOutcome {
+priv enum Vm.SubFieldOutcome {
     Done,
     Failed,
     Fallback,
 }
 
 @cold
+priv fn Vm.drop_scratch_d(mut vm: Vm) {
+    let _ = std.mem.replace(mut vm.scratch_d, std.bytes.Bytes.new())
+}
+
+@inline
 priv fn Vm.reset_scratch_d(mut vm: Vm) {
     vm.scratch_d.clear()
     if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
-        let _ = std.mem.replace(mut vm.scratch_d, std.bytes.Bytes.new())
+        vm.drop_scratch_d()
     }
 }
 
@@ -524,12 +529,10 @@ priv fn Vm.commit_sub_field_slow(mut vm: Vm, k: u32) -> bool {
 /// when the replacement is `Str`/`Strnum`/`Uninit` and `$k` is unmodified, absent, or a
 /// modified `Str`/`Strnum`/`Uninit`.
 @overflow(wrap)
-priv fn Vm.sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, repl_v: Val, k: u32) -> SubFieldOutcome {
+priv fn Vm.sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, repl_v: Val, k: u32) -> Vm.SubFieldOutcome {
     let fidx: u64 = (k - 1).to_u64()
     let rbuf: [u8] = vm.reader.buf.view_of()
-    if !vm.rec.split_done && vm.rec.fields.len() <= fidx {
-        vm.rec.ensure_field(k, rbuf, mut vm.re_cache, vm.enc)
-    }
+    vm.rec.ensure_field(k, rbuf, mut vm.re_cache, vm.enc)
     let consts: [u8] = vm.prog.str_blob.view_of()
     let spans: [ByteSpan] = vm.prog.str_spans.view_of()
     let in_bounds: bool = fidx < vm.rec.fields.len()
@@ -566,32 +569,35 @@ priv fn Vm.sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, repl
         return .Done
     }
     let out_len: u64 = vm.scratch_d.len()
-    if in_bounds && field_clobber_ready(vm) && (vm.ov_mask & 4) == 0
-        && !str_buffer_is_oversized(vm.scratch_d.cap(), out_len)
-    {
-        if is_mod && out_len > 0 {
-            let mv: Val = vm.rec.mod_fields[midx]
-            if mv.has_str_id() && mv.str_id().is_dyn() {
-                let oid: StrId = mv.str_id()
-                let oidx: u64 = oid.index()
-                if vm.str_pool.refs[oidx] == 1 {
-                    std.mem.swap(mut vm.str_pool.bufs[oidx].bytes, mut vm.scratch_d)
-                    vm.scratch_d.clear()
-                    if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
-                        vm.reset_scratch_d()
-                    }
-                    vm.str_pool.hashes[oidx] = 0
-                    let _ = move_slot(mut vm.rec.mod_fields[midx])
-                    store_field_owned(mut vm, fidx, Val.str_val(oid))
-                    vm.i_regs[d_abs] = count.to_i64()
-                    return .Done
-                }
-            }
-        }
-        if vm.str_pool.alloc_swap_fast(mut vm.scratch_d) is .Some(nid) {
-            store_field_owned(mut vm, fidx, Val.str_val(nid))
+    if in_bounds && field_clobber_ready(vm) && (vm.ov_mask & 4) == 0 {
+        if out_len == 0 {
+            vm.reset_scratch_d()
+            store_field_owned(mut vm, fidx, Val.str_val(STR_EMPTY))
             vm.i_regs[d_abs] = count.to_i64()
             return .Done
+        }
+        if !str_buffer_is_oversized(vm.scratch_d.cap(), out_len) {
+            if is_mod {
+                let mv: Val = vm.rec.mod_fields[midx]
+                if mv.has_str_id() && mv.str_id().is_dyn() {
+                    let oid: StrId = mv.str_id()
+                    let oidx: u64 = oid.index()
+                    if vm.str_pool.refs[oidx] == 1 {
+                        std.mem.swap(mut vm.str_pool.bufs[oidx].bytes, mut vm.scratch_d)
+                        vm.reset_scratch_d()
+                        vm.str_pool.hashes[oidx] = 0
+                        let _ = move_slot(mut vm.rec.mod_fields[midx])
+                        store_field_owned(mut vm, fidx, Val.str_val(oid))
+                        vm.i_regs[d_abs] = count.to_i64()
+                        return .Done
+                    }
+                }
+            }
+            if vm.str_pool.try_alloc_swap(mut vm.scratch_d) is .Some(nid) {
+                store_field_owned(mut vm, fidx, Val.str_val(nid))
+                vm.i_regs[d_abs] = count.to_i64()
+                return .Done
+            }
         }
     }
     if !vm.commit_sub_field_slow(k) { return .Failed }
