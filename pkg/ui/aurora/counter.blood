@@ -1,11 +1,13 @@
 namespace ui.aurora
 
-priv extern service Display {
-    fn present(host: u64, quads: [ui.engine.QuadInst], mut next: ui.engine.HostEvent) -> i32 = "blood_aurora_present"
+priv enum Msg { Increment, Reset, Edit { change: ui.FieldChange } }
+
+priv struct Counter {
+    count: u64 = 0
+    name: ui.TextField = ui.TextField {}
 }
 
-@derive(Copy)
-priv enum Msg { Increment }
+priv fn edit(move change: ui.FieldChange) -> Msg { .Edit { change: move change } }
 
 // Seven segments, clockwise from the top, then the middle bar.
 priv fn digit(count: u64, mut v: ui.View<Msg>) {
@@ -25,41 +27,41 @@ priv fn digit(count: u64, mut v: ui.View<Msg>) {
     }
 }
 
-priv fn draw(count: u64, mut v: ui.View<Msg>) {
-    let blue = v.style(ui.Style { bg: .Some(ui.Color.srgb(48, 112, 224, 1.0)), radius: 20.0 })
-    v.col("root", ui.Box { h: .Fill, align: .Center }, |mut v| {
-        v.row("display", ui.Box { h: .Fixed(200.0) }, |mut v| { digit(count, mut v) })
-        v.row("increment", ui.Box { w: .Fixed(144.0), h: .Fixed(80.0), style: blue }, |mut v| {
-            v.on_click(Msg.Increment)
-            for bar in [ui.Rect.new(0.0, 0.0, 32.0, 6.0), ui.Rect.new(0.0, 0.0, 6.0, 32.0)] {
-                let _ = v.paint_rect(ui.PaintRect {
-                    at: bar, pin_x: .Center, pin_y: .Center, radius: 3.0
-                    fill: ui.Color.srgb(255, 255, 255, 1.0)
-                })
-            }
-        })
+priv fn draw(s: Counter, mut v: ui.View<Msg>) {
+    let blue = v.style(ui.Style { bg: .Some(ui.Color.srgb(48, 112, 224, 1.0)), radius: 16.0, font: ui.Font.sized(18.0, 0), text_align: .Some(.Center), text_trim: .Cap })
+    let gray = v.style(ui.Style { bg: .Some(ui.Color.srgb(56, 76, 96, 1.0)), radius: 12.0, font: ui.Font.sized(16.0, 0), text_align: .Some(.Center), text_trim: .Cap })
+    let field = v.style(ui.Style { bg: .Some(ui.Color.srgb(56, 76, 96, 1.0)), radius: 12.0, font: ui.Font.sized(16.0, 0) })
+    let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_MEDIUM) })
+    v.col("root", ui.Box { h: .Fill, align: .Center, gap: 12.0 }, |mut v| {
+        v.row("display", ui.Box { h: .Fixed(200.0) }, |mut v| { digit(s.count, mut v) })
+        v.button_box("increment", "+  Добавить", .Fixed(260.0), .Fixed(56.0), blue, Msg.Increment)
+        v.button_box("reset", "Сбросить", .Fixed(260.0), .Fixed(44.0), gray, Msg.Reset)
+        v.text_box("title", "Название счётчика", .Fixed(260.0), .Fixed(32.0), title)
+        v.text_field("name", "Введите название", s.name, ui.FieldSpec {
+            w: .Fixed(260.0), h: .Fixed(40.0), style: field
+        }, edit)
     })
 }
 
-priv fn update(mut count: u64, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
-    match msg {
-        .Increment => { count = (count + 1u64) % 10u64 }
+priv fn update(mut s: Counter, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Increment => { s.count = (s.count + 1u64) % 10u64 }
+        .Reset => { s.count = 0 }
+        .Edit { change } => { let _ = s.name.apply_change(change) }
     }
     cmds
 }
 
+priv fn editor(s: Counter, focus: ui.Id) -> Option<Editor> {
+    if focus != ui.key("root").child("name") { return .None }
+    .Some(Editor {
+        value: s.name.value.clone()
+        caret: s.name.selection.caret
+        anchor: s.name.selection.anchor
+    })
+}
+
 @export("blood_aurora_counter")
 pub fn counter(host: u64, width: f32, height: f32) -> i32 needs { Display } {
-    let scene = ui.Scene.open<Msg>(32, width, height)
-    scene.prefer(.Instant)
-    let shell = ui.Window.headless(.Dark)
-    let count = 0u64
-    let ev = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: 0 }
-    loop {
-        if !ui.engine.route_event_tick_with(ev, mut scene, mut count, draw, update) { return 1 }
-        let _ = ui.engine.dispatch_host_event_with(ev, mut scene, mut count, draw, update)
-        let _ = scene.step_with(count, mut shell, ui.OutlineText {}, draw)
-        let status = Display.present(host, shell.core.fb.quads.view_of(), mut ev)
-        if status != 0 { return status }
-    }
+    ui.aurora.run(host, width, height, Counter {}, draw, update, editor)
 }

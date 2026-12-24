@@ -8,6 +8,13 @@ typedef struct {
     struct wl_touch *touch;
     struct wl_pointer *pointer;
     HostEvent queue[32];
+    char *payload[32];
+    struct zwp_text_input_manager_v2 *manager;
+    struct zwp_text_input_v2 *ime;
+    uint32_t serial;
+    bool entered, focused, enabled, composing;
+    char surrounding[4097];
+    size_t caret, anchor;
     unsigned head, length;
     bool failed, touching, pressed, inside;
     int32_t finger, tx, ty, px, py;
@@ -16,4 +23,8 @@ typedef struct {
 void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id);
 void input_close(AuroraInput *in);
 void input_push(AuroraInput *in, uint32_t kind, int32_t x, int32_t y);
-int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev);
+uint64_t input_now(void);
+int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev, uint8_t *bytes, size_t cap, uint64_t deadline);
+void ime_open(AuroraInput *in);
+void ime_close(AuroraInput *in);
+void ime_update(AuroraInput *in, bool focused, const uint8_t *value, size_t length, size_t caret, size_t anchor);

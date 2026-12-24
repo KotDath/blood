@@ -1,9 +1,20 @@
 #include "input.h"
 #include <time.h>
+#include <stdlib.h>
+#include <string.h>
+#include <poll.h>
+#include <errno.h>
+#include <limits.h>
 
 // HostEvent coordinates are 1/16 pt, Wayland gives 1/256 px at 2 px/pt.
 static int32_t coord(wl_fixed_t x) { return x / 32; }
 enum { MOVE = 3, DOWN = 4, UP = 5, BLUR = 12 };
+
+uint64_t input_now(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+}
 
 void input_push(AuroraInput *in, uint32_t kind, int32_t x, int32_t y) {
     const unsigned cap = sizeof in->queue / sizeof in->queue[0];
@@ -14,17 +25,52 @@ void input_push(AuroraInput *in, uint32_t kind, int32_t x, int32_t y) {
         in->failed = true;
         return;
     } else ++in->length;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    in->queue[tail] = (HostEvent){.kind = kind, .a = x, .b = y,
-        .t_ns = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec};
+    in->queue[tail] = (HostEvent){.kind = kind, .a = x, .b = y, .t_ns = input_now()};
 }
 
-int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev) {
-    while (!in->length && !in->failed)
-        if (!display || wl_display_dispatch(display) < 0) return -1;
+int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev, uint8_t *bytes, size_t cap, uint64_t deadline) {
+    while (!in->length && !in->failed) {
+        if (display && wl_display_dispatch_pending(display) < 0) return -1;
+        if (in->length || in->failed) break;
+        int timeout = -1;
+        if (deadline != UINT64_MAX) {
+            uint64_t now = input_now();
+            if (now >= deadline) {
+                input_push(in, 1, 0, 0);
+                break;
+            }
+            uint64_t ms = (deadline - now - 1) / 1000000 + 1;
+            timeout = ms > INT_MAX ? INT_MAX : (int)ms;
+        }
+        if (!display && timeout < 0) return -1;
+        struct pollfd fd = {.fd = display ? wl_display_get_fd(display) : -1, .events = POLLIN};
+        if (display && wl_display_prepare_read(display) < 0) continue;
+        if (display && wl_display_flush(display) < 0) {
+            if (errno != EAGAIN) {
+                wl_display_cancel_read(display);
+                return -1;
+            }
+            fd.events |= POLLOUT;
+        }
+        int result = poll(&fd, 1, timeout);
+        int error = errno;
+        if (display) {
+            if (result > 0 && (fd.revents & POLLIN)) {
+                if (wl_display_read_events(display) < 0) return -1;
+            } else wl_display_cancel_read(display);
+        }
+        if ((result < 0 && error != EINTR) || (fd.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+    }
     if (in->failed) return -1;
     *ev = in->queue[in->head];
+    char *s = in->payload[in->head];
+    if (s) {
+        size_t n = strlen(s);
+        if (n > cap) return -1;
+        memcpy(bytes, s, n);
+        free(s);
+        in->payload[in->head] = NULL;
+    }
     in->head = (in->head + 1) % (sizeof in->queue / sizeof in->queue[0]);
     --in->length;
     return 0;
@@ -103,7 +149,12 @@ static void button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t t
 }
 
 static void axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t dir, wl_fixed_t v) {
-    (void)data; (void)p; (void)time; (void)dir; (void)v;
+    (void)p; (void)time;
+    AuroraInput *in = data;
+    if (!in->inside || in->touching) return;
+    input_push(in, MOVE, in->px, in->py);
+    input_push(in, 6, dir == WL_POINTER_AXIS_HORIZONTAL_SCROLL ? -coord(v) : 0,
+               dir == WL_POINTER_AXIS_VERTICAL_SCROLL ? -coord(v) : 0);
 }
 
 static void capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
@@ -137,6 +188,8 @@ void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id) {
 }
 
 void input_close(AuroraInput *in) {
+    ime_close(in);
+    for (unsigned i = 0; i < 32; ++i) free(in->payload[i]);
     capabilities(in, in->seat, 0);
     if (in->seat) wl_seat_destroy(in->seat);
 }

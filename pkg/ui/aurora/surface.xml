@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Client subset of the Aurora compositor's Qt surface extension v1.
+     No Qt headers or shared libraries are used. -->
+<protocol name="aurora_surface">
+  <interface name="qt_surface_extension" version="1">
+    <request name="get_extended_surface">
+      <arg name="extended" type="new_id" interface="qt_extended_surface"/>
+      <arg name="window" type="object" interface="wl_surface"/>
+    </request>
+  </interface>
+  <interface name="qt_extended_surface" version="1">
+    <event name="onscreen_visibility"><arg name="state" type="int"/></event>
+    <event name="set_generic_property">
+      <arg name="key" type="string"/>
+      <arg name="value" type="array"/>
+    </event>
+    <event name="close"/>
+  </interface>
+</protocol>

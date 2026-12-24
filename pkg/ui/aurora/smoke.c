@@ -7,6 +7,8 @@
 #include <string.h>
 #ifdef AURORA_COUNTER
 #include "input.h"
+#include "text-input-v2.h"
+#include "surface.h"
 #endif
 
 typedef struct {
@@ -21,6 +23,9 @@ typedef struct {
 #ifdef AURORA_COUNTER
     AuroraInput input;
     AuroraQuads *renderer;
+    AuroraText *text;
+    struct qt_surface_extension *extension;
+    struct qt_extended_surface *extended;
     bool scripted;
     int step;
 #endif
@@ -37,6 +42,10 @@ static void global(void *data, struct wl_registry *reg, uint32_t id,
 #ifdef AURORA_COUNTER
     if (!w->scripted && !strcmp(name, "wl_seat") && !w->input.seat)
         input_bind(&w->input, reg, id);
+    if (!w->scripted && !strcmp(name, "zwp_text_input_manager_v2") && !w->input.manager)
+        w->input.manager = wl_registry_bind(reg, id, &zwp_text_input_manager_v2_interface, 1);
+    if (!w->scripted && !strcmp(name, "qt_surface_extension") && !w->extension)
+        w->extension = wl_registry_bind(reg, id, &qt_surface_extension_interface, 1);
 #endif
 }
 
@@ -68,6 +77,22 @@ static void popup_done(void *data, struct wl_shell_surface *role) {
     (void)data; (void)role;
 }
 
+#ifdef AURORA_COUNTER
+static void visibility(void *data, struct qt_extended_surface *surface, int32_t state) {
+    (void)surface;
+    Window *w = data;
+    input_push(&w->input, state == 0 || state == 3 ? 12 : 13, 0, 0);
+}
+static void property(void *data, struct qt_extended_surface *s, const char *key, struct wl_array *a) {
+    (void)data; (void)s; (void)key; (void)a;
+}
+static void close_requested(void *data, struct qt_extended_surface *surface) {
+    (void)surface;
+    Window *w = data;
+    input_push(&w->input, 10, 0, 0);
+}
+#endif
+
 static bool open_window(Window *w) {
     static const struct wl_registry_listener globals = {global, removed};
     static const struct wl_shell_surface_listener events = {ping, configure, popup_done};
@@ -80,11 +105,20 @@ static bool open_window(Window *w) {
     if (!w->surface) return false;
 #ifdef AURORA_COUNTER
     w->input.surface = w->surface;
+    ime_open(&w->input);
 #endif
     w->role = wl_shell_get_shell_surface(w->shell, w->surface);
     if (!w->role || wl_shell_surface_add_listener(w->role, &events, w) < 0) return false;
-    wl_shell_surface_set_title(w->role, "Blood GLES smoke");
+    wl_shell_surface_set_title(w->role, "Blood Counter");
+    wl_shell_surface_set_class(w->role, "ru.kotdath.bloodcounter");
     wl_shell_surface_set_maximized(w->role, NULL);
+#ifdef AURORA_COUNTER
+    if (w->extension) {
+        static const struct qt_extended_surface_listener listener = {visibility, property, close_requested};
+        w->extended = qt_surface_extension_get_extended_surface(w->extension, w->surface);
+        if (!w->extended || qt_extended_surface_add_listener(w->extended, &listener, w)) return false;
+    }
+#endif
     if (wl_display_roundtrip(w->display) < 0) return false;
     w->window = wl_egl_window_create(w->surface, w->width, w->height);
     return w->window != NULL;
@@ -93,6 +127,8 @@ static bool open_window(Window *w) {
 static void close_window(Window *w) {
 #ifdef AURORA_COUNTER
     input_close(&w->input);
+    if (w->extended) qt_extended_surface_destroy(w->extended);
+    if (w->extension) qt_surface_extension_destroy(w->extension);
 #endif
     if (w->window) wl_egl_window_destroy(w->window);
     if (w->role) wl_shell_surface_destroy(w->role);
@@ -107,30 +143,57 @@ static void close_window(Window *w) {
 extern int32_t blood_aurora_counter(uint64_t host, float width, float height);
 
 // Synchronous callback: the borrowed frame expires when we return to Blood.
-int32_t blood_aurora_present(uint64_t host, const QuadInst *items, size_t count, HostEvent *next) {
+int32_t blood_aurora_present(uint64_t host, const QuadInst *items, size_t count,
+    const TextRun *runs, size_t nr, const uint8_t *bytes, size_t len,
+    const ClipRect *clips, size_t nc, uint32_t focused,
+    const uint8_t *value, size_t value_len, uint64_t caret, uint64_t anchor, uint64_t deadline, HostEvent *next,
+    uint8_t *payload, size_t cap) {
     Window *w = (Window *)(uintptr_t)host;
     glViewport(0, 0, w->width, w->height);
     glClearColor(0.01f, 0.02f, 0.035f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (!aurora_quads_draw(w->renderer, items, count, w->width / 2.f, w->height / 2.f, 2)) {
+    if (!aurora_quads_draw(w->renderer, items, count, clips, nc, w->width / 2.f, w->height / 2.f, 2)) {
         fprintf(stderr, "failed to draw %zu Blood quads\n", count);
         return -1;
     }
+    if (!aurora_text_draw(w->text, runs, nr, bytes, len, clips, nc, w->width, w->height)) return -1;
+    ime_update(&w->input, focused, value, value_len, caret, anchor);
     if (w->scripted) {
         // The top segment is lit for zero, dark for one. The right stays lit.
         GLubyte top[4], right[4];
         glReadPixels(w->width / 2, w->height - 89, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
         glReadPixels(w->width / 2 + 60, w->height - 145, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
         printf("frame %d: %zu quads, green(top/right) = %u/%u\n", w->step, count, top[1], right[1]);
-        if (glGetError() || count != 10 || right[1] < 180 ||
-            (w->step == 2 ? top[1] > 40 : top[1] < 180)) return -1;
+        if (glGetError() || count < 10 || nr < 3 || right[1] < 180 ||
+            (w->step >= 2 ? top[1] > 40 : top[1] < 180)) return -1;
+        // The Cyrillic heading sits on the clear background, without a quad.
+        GLubyte label[520 * 64 * 4];
+        if (w->width < 520 || w->height < 736) return -1;
+        glReadPixels(w->width/2-260, w->height-736, 520, 64, GL_RGBA, GL_UNSIGNED_BYTE, label);
+        unsigned lit = 0;
+        for (size_t i = 1; i < sizeof label; i += 4) lit += label[i] > 100;
+        if (glGetError() || lit < 100) return -1;
     }
     if (w->window && !eglSwapBuffers(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW))) return -1;
     if (w->scripted) {
-        if (w->step == 2) return 1;
-        input_push(&w->input, w->step++ ? 5 : 4, w->width * 4, 240 * 16);
+        static const char sample[] = "Привет";
+        int step = w->step++;
+        if (step < 4) {
+            input_push(&w->input, (step & 1) ? 5 : 4, w->width * 4, (step < 2 ? 240 : 402) * 16);
+        } else if (step == 4) {
+            if (!focused || cap < sizeof sample) return -1;
+            memcpy(payload, sample, sizeof sample);
+            *next = (HostEvent){.kind=16, .a=sizeof sample-1, .t_ns=next->t_ns+1};
+            return 0;
+        } else if (step == 5) {
+            deadline = input_now() + 5000000;
+            int rc = input_next(&w->input, w->display, next, payload, cap, deadline);
+            return rc == 0 && next->kind == 1 && next->t_ns >= deadline ? 0 : -1;
+        } else {
+            return value_len == sizeof sample-1 && !memcmp(value, sample, value_len) ? 1 : -1;
+        }
     }
-    return input_next(&w->input, w->display, next);
+    return input_next(&w->input, w->display, next, payload, cap, deadline);
 }
 #else
 static bool pixel(int x, int y, int height, int red, int green) {
@@ -161,9 +224,9 @@ static bool frame(const AuroraQuads *q, int width, int height) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     QuadInst unsupported = {.kind = 1};
-    return aurora_quads_draw(q, NULL, 0, width, height, 1) &&
-           !aurora_quads_draw(q, &unsupported, 1, width, height, 1) &&
-           aurora_quads_draw(q, items, 3, width / 2.f, height / 2.f, 2) &&
+    return aurora_quads_draw(q, NULL, 0, NULL, 0, width, height, 1) &&
+           !aurora_quads_draw(q, &unsupported, 1, NULL, 0, width, height, 1) &&
+           aurora_quads_draw(q, items, 3, NULL, 0, width / 2.f, height / 2.f, 2) &&
            pixel(9, 9, height, 0, 0) && pixel(101, 9, height, 255, 0) &&
            pixel(36, 32, height, 255, 0) && pixel(48, 32, height, 128, 128) &&
            pixel(48, 90, height, 0, 0);
@@ -210,8 +273,10 @@ int main(int argc, char **argv) {
     CHECK(aurora_quads_init(&q));
 #ifdef AURORA_COUNTER
     w.renderer = &q;
+    w.text = aurora_text_init();
+    CHECK(w.text);
     CHECK(blood_aurora_counter((uintptr_t)&w, w.width / 2.f, w.height / 2.f) == 1);
-    if (w.scripted) puts("PASS Blood counter: 0 -> 1");
+    if (w.scripted) puts("PASS Blood counter: 0 -> 1, Cyrillic label, field focus and commit");
 #else
     for (int i = 0; i < (live ? 3 : 1); ++i) {
         CHECK(frame(&q, w.width, w.height));
@@ -224,6 +289,9 @@ int main(int argc, char **argv) {
 #endif
     status = 0;
 done:
+#ifdef AURORA_COUNTER
+    aurora_text_destroy(w.text);
+#endif
     if (q.program) aurora_quads_destroy(&q);
     if (d != EGL_NO_DISPLAY) {
         eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);

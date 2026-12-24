@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Blood Counter
+Name[ru]=Счётчик Blood
+Exec=ru.kotdath.bloodcounter
+Icon=ru.kotdath.bloodcounter
+X-Nemo-Application-Type=generic
+
+[X-Application]
+OrganizationName=ru.kotdath
+ApplicationName=bloodcounter
+Permissions=

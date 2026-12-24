@@ -1,80 +1,121 @@
-# Aurora OS: experimental GLES 3.0 quad renderer
+# Blood UI on Aurora OS
 
-`gles.c` consumes the generated `QuadInst` ABI from `ui.engine` as instanced
-vertex attributes. The caller supplies a current ES 3 context, viewport and
-draw order. Use a linear framebuffer with depth, culling and scissor disabled.
-The pass changes GL program, VAO, array buffer and blending state.
+`counter.blood` supplies the model, view, update and focused editor to
+`ui.aurora.run`. The runner drives a retained `ui.Scene` and uses a headless
+`ui.Window` to encode frames. The C host borrows each frame synchronously,
+draws it with EGL / GLES 3.0 and waits for Wayland input or a monotonic
+deadline. It follows [SaveGame's Aurora Godot port](https://github.com/savegame/godot/blob/4.7_auroraos/platform/linuxbsd/wayland/wayland_thread.cpp)
+for maximized `wl_shell` windows. The compositor's surface extension and
+`zwp_text_input_v2` are Wayland protocols. No Qt, QML, wgpu or Vulkan
+runtime is required. HarfBuzz itself is written in C++.
 
-Supported: plain solid fills, four corner radii, inline rectangular clips,
-point-to-pixel scale and premultiplied alpha. Nonzero kind, flags, border
-or shadow reject the batch. The Linux wgpu host is unchanged.
+## Host tests
 
-## Blood counter
-
-`counter.blood` runs a retained `ui.Scene` with a headless `ui.Window` for
-frame encoding. The synchronous C host renders its borrowed quad slice and
-returns the next input event. A single contact or left mouse button drives
-`on_click`; tapping plus advances the seven-segment digit modulo ten.
-The demo assumes two pixels per point. It has no font rendering, keyboard,
-generic `ui.run` adapter, animation timer, or RPM packaging yet.
-
-With Blood 0.0.22 and CMake 3.18+, start in the repository root:
+Use Blood 0.0.22, CMake 3.18+, Clang, wayland-scanner and development files
+for EGL, GLES, Wayland client/EGL, HarfBuzz, Fontconfig and FreeType. Set
+`TEXT_PROTOCOL` to an absolute path to `text-input-unstable-v2.xml` (for
+example from the QtWayland protocol data or Godot's Aurora port).
 
 ```sh
 blood test pkg/ui/aurora/
 src=$PWD/pkg/ui/aurora
-mkdir -p "$HOME/blood-gles-out"
-cd "$HOME/blood-gles-out"
+out=$HOME/blood-gles-out
+mkdir -p "$out"
+cd "$out"
 cmake -DTARGET_CPU=x64 -P "$src/core.cmake"
+# Use the archive path printed above. Reconfigure after changing Blood code.
+core=/absolute/path/to/counter-x64-HASH.a
+cmake -S "$src" -B host -DCMAKE_C_COMPILER=clang \
+  -DCORE_ARCHIVE="$core" -DTEXT_PROTOCOL="$TEXT_PROTOCOL"
+cmake --build host -j4
+(cd host && ctest --output-on-failure)
 ```
 
-Use `arm64` for AArch64. The script stages the Blood sources with desktop
-link directives omitted from the copied UI manifest. It prints an archive
-path containing the content hash. Set `archive` to that exact path. Use
-the matching Aurora SDK build shell with `src` and `archive` available on
-the shared filesystem, or the Linux host compiler for the local test:
+`core.cmake` strips desktop link directives in a temporary copy of the
+workspace. The original Linux backend is untouched. The standalone GPU
+test needs no Blood archive:
 
 ```sh
-cc -std=gnu11 -Wall -Wextra -Werror -DAURORA_COUNTER \
-  "$src/gles.c" "$src/input.c" "$src/smoke.c" "$archive" \
-  -lEGL -lGLESv2 -lwayland-egl -lwayland-client -lm -pthread -o blood-counter
-EGL_PLATFORM=surfaceless ./blood-counter --test
+cc -std=gnu11 -Wall -Wextra -Werror "$src/gles.c" "$src/smoke.c" \
+  -lEGL -lGLESv2 -lwayland-egl -lwayland-client -o ./gles
+EGL_PLATFORM=surfaceless ./gles
 ```
 
-Copy the target executable to `/tmp/blood-counter` on Aurora. Run in an
-unlocked user session. Omit `--wayland-test` to interact until interrupted.
+## Regular RPM
+
+Generate icons with ImageMagick on the host. Mount the repository and
+protocol read-only, and the output directory writable, in Aurora DevKit.
+Use absolute paths valid inside the build environment for `src`, `core`,
+`out` and `TEXT_PROTOCOL`. Use a separate build directory per architecture.
 
 ```sh
+mkdir -p "$out/sdk-build"
+for size in 86 108 128 172; do
+  magick -background none -density 240 "$src/rpm/icon.svg" \
+    -resize "${size}x${size}" "PNG32:$out/sdk-build/$size.png"
+done
+```
+
+Inside DevKit, with the target compiler and `rpmbuild` available:
+
+```sh
+cmake -S "$src" -B "$out/sdk-build" -DAURORA_RPM=ON \
+  -DCORE_ARCHIVE="$core" -DTEXT_PROTOCOL="$TEXT_PROTOCOL" -DCMAKE_BUILD_TYPE=Release
+cmake --build "$out/sdk-build" --target rpm -j4
+rpm=$(echo "$out"/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0*.rpm)
+rpm-validator -p regular --color never "$rpm"
+```
+
+`regular` disallows direct system FreeType and HarfBuzz dependencies.
+CMake verifies and builds pinned static sources; for offline builds pass
+`-DFONT_SOURCES=/path/to/archives` containing `freetype.tar.gz` and
+`harfbuzz.tar.gz` matching the hashes in CMakeLists.txt. This software
+includes portions of the FreeType Project (www.freetype.org). See the
+packaged FTL.TXT and HarfBuzz.txt. The generic launcher type produces a
+Silica recommendation from the validator.
+
+For ARM64 generate the archive with `-DTARGET_CPU=arm64`, use `aarch64`
+for the RPM directory and add these CMake arguments in DevKit:
+
+```text
+-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64
+-DCMAKE_C_COMPILER=/opt/cross/bin/aarch64-meego-linux-gnu-gcc
+-DCMAKE_CXX_COMPILER=/opt/cross/bin/aarch64-meego-linux-gnu-g++
+-DCMAKE_SYSROOT=/opt/cross/aarch64-meego-linux-gnu/sys-root
+-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+```
+
+Sign separately with read-only SDK credentials:
+
+```sh
+rpmsign-external sign --key "$keys/regular_key.pem" --cert "$keys/regular_cert.pem" "$rpm"
+rpm-validator -p regular --color never "$rpm"
+```
+
+Copy the signed x86_64 package to the emulator's Downloads directory.
+In an unlocked user session:
+
+```sh
+gdbus call --system --dest ru.omp.APM --object-path /ru/omp/APM \
+  --method ru.omp.APM.Install "$HOME/Downloads/$(basename "$rpm")" '{}'
+# After APM reports success:
 XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=../../display/wayland-0 \
-  EGL_PLATFORM=wayland /tmp/blood-counter --wayland-test
+  EGL_PLATFORM=wayland /usr/bin/ru.kotdath.bloodcounter --wayland-test
 ```
 
-Both automated modes inject down/up events into the host queue and check
-segment pixels before and after the click. Test the Wayland seat separately
-by tapping the button in interactive mode.
+Both `--test` (Mesa surfaceless) and `--wayland-test` inject input and
+check segment pixels, heading ink, field focus, UTF-8 commit and a timed
+wakeup. Check the real seat separately: launch Blood Counter from the
+menu, increment, enter a Cyrillic name, backspace, then reset. The name
+should remain visible. Aurora 5.2.1.200 x86_64 uses Mesa llvmpipe here.
 
-## Standalone renderer test from the repository root
+## Scope
 
-Install development headers for EGL, GLES, wayland-client and wayland-egl.
-With Mesa on Linux:
-
-```sh
-cc -std=gnu11 -Wall -Wextra -Werror pkg/ui/aurora/gles.c pkg/ui/aurora/smoke.c \
-  -lEGL -lGLESv2 -lwayland-egl -lwayland-client -o /tmp/blood-aurora-gles
-EGL_PLATFORM=surfaceless /tmp/blood-aurora-gles
-```
-
-In an Aurora SDK build shell run the same compile command with the target
-compiler and a shared output path. Copy the executable to `/tmp/blood-aurora-gles`
-on the emulator. As the logged-in user in an unlocked session:
-
-```sh
-XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=../../display/wayland-0 \
-  EGL_PLATFORM=wayland /tmp/blood-aurora-gles --wayland
-```
-
-The window path uses `wl_shell_surface_set_maximized` and handles configure
-events, as in [SaveGame's Aurora port of Godot](https://github.com/savegame/godot/blob/4.7_auroraos/platform/linuxbsd/wayland/wayland_thread.cpp).
-It requires `wl_shell`, which many desktop compositors omit. The test checks
-five framebuffer pixels before each swap and exits after three frames.
-`PASS` covers GPU readback, not compositor output or hardware acceleration.
+This adapter is separate from desktop `ui.run`. The sample host still
+selects the entry symbol, app ID and title. It assumes two pixels per
+point, one touch contact or left mouse button, and a single-line editor.
+Layout uses `OutlineText`; FreeType and HarfBuzz draw the actual glyphs.
+The renderer supports solid rounded rectangles, borders, indexed clips
+and atlas text (512 clips/runs combined, 4096 glyphs). It draws all quads
+before text. Mixed draw bands, images, icons, canvas, shadows, materials,
+hardware keyboard and accessibility integration remain outside this demo.
