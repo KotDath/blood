@@ -557,7 +557,7 @@ priv fn bas_step_batch_with_db(mut child: AbiPrepared, w: u64, eff_max: u64, eag
         }
         out_status = DRAIN_ROWS_CLEAN_DONE
     }
-    clean_flag = bas_step_clean_flag(child.stmt, status, dbs[0].gate_val)
+    clean_flag = bas_step_out_flags(mut child.stmt, status, dbs[0].gate_val)
     std.hot.box_restore(move owner, move dbs)
     status
 }

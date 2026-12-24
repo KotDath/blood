@@ -255,12 +255,17 @@ typedef void (*sqlite3_destructor_type)(void *);
 _Static_assert(BS_MAX_RETAINED == 134217728u, "BS_MAX_RETAINED must match query/results.blood MAX_RETAINED");
 _Static_assert(BS_PBINDS_CAP < BS_MAX_RETAINED, "BS_PBINDS_CAP must be smaller than BS_MAX_RETAINED");
 
+#define BS_META_CLEAN           0u
+#define BS_META_ARMED           1u
+#define BS_META_DIRTY           2u
+
 #define BS_BAS_RESET_FIRST      1u
 #define BS_BAS_STEP             2u
 #define BS_BAS_EAGER_DONE       4u
 #define BS_BAS_OUT_APPLIED_MASK 0x0fffffffu
 #define BS_BAS_OUT_RESET_DONE   0x10000000u
 #define BS_BAS_OUT_CLEAN_DONE   0x20000000u
+#define BS_BAS_OUT_REBOUND      0x40000000u
 
 typedef struct bs_alloc_hdr {
     uint64_t size;
@@ -365,7 +370,6 @@ struct sqlite3_stmt {
     uint8_t              has_last_pbinds;
     uint8_t              meta_refresh;
     uint64_t             clean_done_epoch;
-    uint64_t             meta_write_epoch;
     uint64_t             retained_bytes;
     bs_bind_dtor        *bind_dtors;
     int                  bind_dtors_cap;
@@ -1044,6 +1048,21 @@ static void bs_clear_col_slots(sqlite3_stmt *stmt) {
     }
 }
 
+static void bs_drop_col_meta(sqlite3_stmt *stmt) {
+    if (BS_UNLIKELY(stmt->col_names != NULL)) {
+        bs_free_str_array(stmt->col_names, stmt->ncol);
+        stmt->col_names = NULL;
+    }
+    if (BS_UNLIKELY(stmt->col_decls != NULL)) {
+        bs_free_str_array(stmt->col_decls, stmt->ncol);
+        stmt->col_decls = NULL;
+    }
+}
+
+static inline void bs_arm_meta_refresh(sqlite3_stmt *stmt) {
+    if (stmt->meta_refresh == BS_META_CLEAN) stmt->meta_refresh = BS_META_ARMED;
+}
+
 static int bs_reset_stmt_cols_locked(sqlite3_stmt *stmt, uint32_t new_ncols) {
     if (BS_UNLIKELY(new_ncols > (uint32_t)INT_MAX)) {
         return SQLITE_NOMEM;
@@ -1058,10 +1077,7 @@ static int bs_reset_stmt_cols_locked(sqlite3_stmt *stmt, uint32_t new_ncols) {
         new_cols = (bs_col_buf *)BS_CALLOC((size_t)new_ncols, sizeof(bs_col_buf));
         if (BS_UNLIKELY(!new_cols)) return SQLITE_NOMEM;
     }
-    bs_free_str_array(stmt->col_names, stmt->ncol);
-    stmt->col_names = NULL;
-    bs_free_str_array(stmt->col_decls, stmt->ncol);
-    stmt->col_decls = NULL;
+    bs_drop_col_meta(stmt);
     bs_free_batch(stmt);
     stmt->batch_misses = 0;
     bs_clear_col_slots(stmt);
@@ -1081,53 +1097,67 @@ static int bs_reset_stmt_cols_locked(sqlite3_stmt *stmt, uint32_t new_ncols) {
     return SQLITE_OK;
 }
 
-static int bs_col_meta_equal(sqlite3_stmt *stmt, int iCol, bs_meta_fn fn,
-                             const char *cached, int empty_is_null, int *out_same) {
-    uint8_t tmp[128];
+static int bs_read_col_meta_locked(sqlite3_stmt *stmt, int iCol, bs_meta_fn fn,
+                                   uint8_t stack[128], size_t cap,
+                                   const uint8_t **out_ptr, size_t *out_len,
+                                   uint64_t *out_need, char **out_heap) {
+    *out_heap = NULL;
     uint64_t needed = 0;
-    int32_t rc = fn(stmt->handle, (uint32_t)iCol, tmp, sizeof(tmp), &needed);
+    int32_t rc = fn(stmt->handle, (uint32_t)iCol, stack, cap, &needed);
     if (BS_UNLIKELY(rc != BSQLITE_OK)) {
         return bs_record_err(stmt->db, stmt->handle, rc);
     }
-    if (empty_is_null && cached == bs_empty_decl_sentinel) {
-        *out_same = (needed == 0);
+    if (needed <= (uint64_t)cap) {
+        *out_ptr = stack;
+        *out_len = (size_t)needed;
+        *out_need = needed;
         return SQLITE_OK;
     }
-    if (empty_is_null && needed == 0) {
-        *out_same = 0;
-        return SQLITE_OK;
+    if (BS_UNLIKELY(needed >= (uint64_t)SIZE_MAX)) {
+        return bs_set_simple_err(stmt->db, SQLITE_NOMEM, "out of memory");
     }
-    size_t clen = strlen(cached);
-    if (needed != (uint64_t)clen) {
-        *out_same = 0;
-        return SQLITE_OK;
-    }
-    if (clen == 0) {
-        *out_same = 1;
-        return SQLITE_OK;
-    }
-    if (clen <= sizeof(tmp)) {
-        *out_same = (memcmp(cached, tmp, clen) == 0);
-        return SQLITE_OK;
-    }
-    uint8_t *buf = (uint8_t *)malloc(clen);
+    char *buf = (char *)malloc((size_t)needed + 1u);
     if (BS_UNLIKELY(!buf)) {
         return bs_set_simple_err(stmt->db, SQLITE_NOMEM, "out of memory");
     }
     uint64_t needed2 = 0;
-    rc = fn(stmt->handle, (uint32_t)iCol, buf, clen, &needed2);
-    int same = (rc == BSQLITE_OK && needed2 == needed && memcmp(cached, buf, clen) == 0);
-    free(buf);
+    rc = fn(stmt->handle, (uint32_t)iCol, (uint8_t *)buf, (size_t)needed, &needed2);
     if (BS_UNLIKELY(rc != BSQLITE_OK)) {
+        free(buf);
         return bs_record_err(stmt->db, stmt->handle, rc);
     }
-    *out_same = same;
+    *out_ptr = (const uint8_t *)buf;
+    *out_len = (needed2 < needed) ? (size_t)needed2 : (size_t)needed;
+    *out_need = needed2;
+    *out_heap = buf;
     return SQLITE_OK;
 }
 
-static int bs_check_col_meta_array_locked(sqlite3_stmt *stmt, char ***arr_ptr,
+static int bs_col_meta_equal(sqlite3_stmt *stmt, int iCol, bs_meta_fn fn,
+                             const char *cached, int empty_is_null, int *out_same) {
+    uint8_t tmp[128];
+    const uint8_t *ptr = NULL;
+    size_t len = 0;
+    uint64_t need = 0;
+    char *heap = NULL;
+    int rc = bs_read_col_meta_locked(stmt, iCol, fn, tmp, sizeof(tmp),
+                                     &ptr, &len, &need, &heap);
+    if (BS_UNLIKELY(rc != SQLITE_OK)) return rc;
+    if (empty_is_null && cached == bs_empty_decl_sentinel) {
+        *out_same = (need == 0);
+    } else if (empty_is_null && need == 0) {
+        *out_same = 0;
+    } else {
+        size_t clen = strlen(cached);
+        *out_same = (need == (uint64_t)clen && len == clen &&
+                     (clen == 0 || memcmp(cached, ptr, clen) == 0));
+    }
+    free(heap);
+    return SQLITE_OK;
+}
+
+static int bs_check_col_meta_array_locked(sqlite3_stmt *stmt, char *const *arr,
                                           bs_meta_fn fn, int empty_is_null, int *out_changed) {
-    char **arr = *arr_ptr;
     if (!arr) return SQLITE_OK;
     for (int i = 0; i < stmt->ncol; i++) {
         if (!arr[i]) continue;
@@ -1135,8 +1165,6 @@ static int bs_check_col_meta_array_locked(sqlite3_stmt *stmt, char ***arr_ptr,
         int rc = bs_col_meta_equal(stmt, i, fn, arr[i], empty_is_null, &same);
         if (BS_UNLIKELY(rc != SQLITE_OK)) return rc;
         if (!same) {
-            bs_free_str_array(arr, stmt->ncol);
-            *arr_ptr = NULL;
             *out_changed = 1;
             return SQLITE_OK;
         }
@@ -1154,9 +1182,8 @@ BS_NOINLINE static int bs_refresh_stmt_meta_locked(sqlite3_stmt *stmt) {
     (void)busy;
     (void)nparams;
     uint8_t new_ro = (ro != 0) ? 1 : 0;
-    uint8_t old_ro = stmt->readonly;
     int old_ncol = stmt->ncol;
-    int changed = (new_ro != old_ro);
+    int changed = (new_ro != stmt->readonly);
     if (BS_UNLIKELY(old_ncol < 0 || (uint32_t)old_ncol != ncols)) {
         int rrc = bs_reset_stmt_cols_locked(stmt, ncols);
         if (BS_UNLIKELY(rrc != SQLITE_OK)) {
@@ -1164,14 +1191,23 @@ BS_NOINLINE static int bs_refresh_stmt_meta_locked(sqlite3_stmt *stmt) {
         }
         changed = 1;
     } else if (BS_UNLIKELY(stmt->col_names != NULL || stmt->col_decls != NULL)) {
-        int meta_changed = 0;
-        int crc = bs_check_col_meta_array_locked(stmt, &stmt->col_names,
-                                                 bsqlite_column_name, 0, &meta_changed);
+        int names_changed = 0;
+        int decls_changed = 0;
+        int crc = bs_check_col_meta_array_locked(stmt, stmt->col_names,
+                                                 bsqlite_column_name, 0, &names_changed);
         if (BS_UNLIKELY(crc != SQLITE_OK)) return crc;
-        crc = bs_check_col_meta_array_locked(stmt, &stmt->col_decls,
-                                             bsqlite_column_decltype, 1, &meta_changed);
+        crc = bs_check_col_meta_array_locked(stmt, stmt->col_decls,
+                                             bsqlite_column_decltype, 1, &decls_changed);
         if (BS_UNLIKELY(crc != SQLITE_OK)) return crc;
-        if (meta_changed) {
+        if (names_changed) {
+            bs_free_str_array(stmt->col_names, stmt->ncol);
+            stmt->col_names = NULL;
+        }
+        if (decls_changed) {
+            bs_free_str_array(stmt->col_decls, stmt->ncol);
+            stmt->col_decls = NULL;
+        }
+        if (names_changed || decls_changed) {
             bs_clear_col_slots(stmt);
             bs_bump_row_epoch(stmt);
             changed = 1;
@@ -1181,12 +1217,8 @@ BS_NOINLINE static int bs_refresh_stmt_meta_locked(sqlite3_stmt *stmt) {
     if (changed) {
         stmt->has_seen_row = 0;
         stmt->clean_done_epoch = 0;
-        if (old_ro && old_ncol != 0 && (!new_ro || stmt->ncol == 0)) {
-            db->write_epoch++;
-        }
     }
-    stmt->meta_refresh = 0;
-    stmt->meta_write_epoch = db->write_epoch;
+    stmt->meta_refresh = BS_META_CLEAN;
     return SQLITE_OK;
 }
 
@@ -1202,11 +1234,10 @@ static void bs_release_stmt_buffers(sqlite3_stmt *stmt) {
         stmt->last_pbinds = NULL;
     }
     stmt->has_last_pbinds = 0;
-    stmt->meta_refresh = 0;
+    stmt->meta_refresh = BS_META_CLEAN;
     stmt->pending_flags = 0;
     stmt->has_large_bind = 0;
     stmt->clean_done_epoch = 0;
-    stmt->meta_write_epoch = 0;
     stmt->retained_bytes = 0;
     stmt->step_state = BS_STEP_READY;
     stmt->has_seen_row = 0;
@@ -1217,14 +1248,7 @@ static void bs_release_stmt_buffers(sqlite3_stmt *stmt) {
         free(stmt->cols);
         stmt->cols = stmt->inline_cols;
     }
-    if (BS_UNLIKELY(stmt->col_names != NULL)) {
-        bs_free_str_array(stmt->col_names, stmt->ncol);
-        stmt->col_names = NULL;
-    }
-    if (BS_UNLIKELY(stmt->col_decls != NULL)) {
-        bs_free_str_array(stmt->col_decls, stmt->ncol);
-        stmt->col_decls = NULL;
-    }
+    bs_drop_col_meta(stmt);
     if (BS_UNLIKELY(stmt->param_names != NULL)) {
         bs_free_str_array(stmt->param_names, stmt->nparam);
         stmt->param_names = NULL;
@@ -1952,9 +1976,8 @@ static int bs_prepare_impl(sqlite3 *db, const char *zSql, int nByte,
     stmt->has_large_bind = 0;
     stmt->has_seen_row = 0;
     stmt->has_last_pbinds = 0;
-    stmt->meta_refresh = 1;
+    stmt->meta_refresh = BS_META_ARMED;
     stmt->clean_done_epoch = 0;
-    stmt->meta_write_epoch = db->write_epoch;
     stmt->retained_bytes = 0;
     stmt->pr_prev = NULL;
     stmt->pr_next = NULL;
@@ -2022,12 +2045,43 @@ static inline void bs_flush_col_dirty(sqlite3_stmt *stmt) {
     }
 }
 
-BS_COLD static int bs_step_meta_fail(sqlite3_stmt *stmt, int mrc) {
+BS_COLD static void bs_step_clear_row(sqlite3_stmt *stmt) {
     stmt->on_row = BS_ROW_NONE;
     stmt->batch_misses = 0;
     stmt->step_state = BS_STEP_OTHER;
     bs_flush_col_dirty(stmt);
+}
+
+BS_COLD static int bs_step_one_bad(sqlite3_stmt *stmt, const char *msg) {
+    bs_step_clear_row(stmt);
+    return bs_set_simple_err(stmt->db, SQLITE_INTERNAL, msg);
+}
+
+BS_COLD static int bs_step_meta_fail(sqlite3_stmt *stmt, int32_t step_rc, int mrc) {
+    bs_step_clear_row(stmt);
+    if (step_rc == BSQLITE_ROW && stmt->handle != 0 && !stmt->db->trapped) {
+        stmt->db->reset_epoch++;
+        int32_t rrc = bsqlite_reset(stmt->handle);
+        if (BS_UNLIKELY(rrc == BSQLITE_TRAP)) {
+            return bs_record_trap(stmt->db);
+        }
+        if (rrc == BSQLITE_OK) stmt->step_state = BS_STEP_READY;
+        bs_arm_meta_refresh(stmt);
+    }
     return mrc;
+}
+
+static inline int bs_maybe_refresh_meta_locked(sqlite3_stmt *stmt, int has_bas,
+                                               uint32_t out_applied) {
+    uint8_t mr = stmt->meta_refresh;
+    if (BS_LIKELY(mr == BS_META_CLEAN)) return SQLITE_OK;
+    if (has_bas && mr == BS_META_ARMED &&
+        BS_LIKELY((out_applied & BS_BAS_OUT_REBOUND) == 0u)) {
+        stmt->meta_refresh = BS_META_CLEAN;
+        return SQLITE_OK;
+    }
+    stmt->meta_refresh = BS_META_DIRTY;
+    return bs_refresh_stmt_meta_locked(stmt);
 }
 
 static inline void bs_advance_on_row(sqlite3_stmt *stmt, uint8_t prev_on, int32_t rc) {
@@ -2588,14 +2642,6 @@ BS_COLD static int bs_bas_fail_clear(sqlite3_stmt *stmt, int had_reset, int is_t
                    : bs_set_simple_err(db, SQLITE_INTERNAL, "invalid bind batch descriptor");
 }
 
-BS_COLD static int bs_step_one_bad(sqlite3_stmt *stmt, const char *msg) {
-    stmt->on_row = BS_ROW_NONE;
-    stmt->batch_misses = 0;
-    stmt->step_state = BS_STEP_OTHER;
-    bs_flush_col_dirty(stmt);
-    return bs_set_simple_err(stmt->db, SQLITE_INTERNAL, msg);
-}
-
 static inline int bs_bas_reconcile(sqlite3_stmt *stmt, uint8_t pf, int want_step,
                                    int32_t rc, uint32_t out_applied, int *out_all_applied) {
     sqlite3 *db = stmt->db;
@@ -2803,6 +2849,15 @@ static inline int bs_pbind_try_bytes(sqlite3_stmt *stmt, int idx, const void *da
 
 BS_COLD static int bs_step_err(sqlite3_stmt *stmt, int32_t rc);
 
+static inline int bs_step_finish_locked(sqlite3_stmt *stmt, uint8_t prev_on, int32_t rc,
+                                        int has_bas, uint32_t out_applied) {
+    int mrc = bs_maybe_refresh_meta_locked(stmt, has_bas, out_applied);
+    if (BS_UNLIKELY(mrc != SQLITE_OK)) return bs_step_meta_fail(stmt, rc, mrc);
+    bs_advance_on_row(stmt, prev_on, rc);
+    bs_flush_col_dirty(stmt);
+    return (int)rc;
+}
+
 BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
     sqlite3 *db = stmt->db;
     if (BS_UNLIKELY((db->pending_reset_head != NULL &&
@@ -2818,14 +2873,7 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
         db->reset_epoch++;
         stmt->step_state = BS_STEP_OTHER;
         if (BS_LIKELY(rc >= BSQLITE_ROW)) {
-            if (BS_UNLIKELY(stmt->meta_refresh)) {
-                int mrc = bs_refresh_stmt_meta_locked(stmt);
-                if (BS_UNLIKELY(mrc != SQLITE_OK)) return bs_step_meta_fail(stmt, mrc);
-            }
-            bs_advance_on_row(stmt, on, rc);
-            bs_flush_col_dirty(stmt);
-            if (rc == BSQLITE_DONE) stmt->meta_refresh = 1;
-            return (int)rc;
+            return bs_step_finish_locked(stmt, on, rc, 0, 0u);
         }
         return bs_step_err(stmt, rc);
     }
@@ -2851,7 +2899,6 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
     int32_t out_status = BS_DRAIN_INELIGIBLE;
     uint32_t bflags = flags;
     if (stmt->has_seen_row && stmt->readonly && on == BS_ROW_NONE &&
-        (!stmt->meta_refresh || stmt->meta_write_epoch == db->write_epoch) &&
         (unsigned int)(stmt->ncol - 1) < BS_BATCH_MAX_COLS) {
         b = bs_ensure_batch(stmt);
         if (BS_LIKELY(b != NULL)) {
@@ -2887,24 +2934,25 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
         return bs_set_simple_err(db, SQLITE_INTERNAL, "invalid batch row descriptor");
     }
     if (BS_LIKELY(rc >= BSQLITE_ROW)) {
-        if (BS_UNLIKELY(stmt->meta_refresh)) {
-            int mrc = bs_refresh_stmt_meta_locked(stmt);
+        if (BS_UNLIKELY(!stmt->readonly || stmt->ncol == 0)) db->write_epoch++;
+        if (stmt->meta_refresh != BS_META_CLEAN) {
+            int mrc = bs_maybe_refresh_meta_locked(stmt, 1, out_applied);
             if (BS_UNLIKELY(mrc != SQLITE_OK)) {
                 if (used_batch && stmt->batch) bs_clear_batch(stmt->batch);
-                return bs_step_meta_fail(stmt, mrc);
+                return bs_step_meta_fail(stmt, rc, mrc);
             }
-            if (used_batch && stmt->batch != b) {
+            if (used_batch && stmt->batch == NULL) {
                 b = NULL;
                 if (BS_UNLIKELY(rc == BSQLITE_ROW &&
                                 (out_rows != 0u || out_bytes != 0u ||
                                  out_status == BS_DRAIN_ROWS_CLEAN_DONE))) {
-                    (void)bs_step_meta_fail(stmt, 0);
-                    return bs_set_simple_err(db, SQLITE_INTERNAL, "invalid batch row descriptor");
+                    int erc = bs_set_simple_err(db, SQLITE_INTERNAL,
+                                                "invalid batch row descriptor");
+                    return bs_step_meta_fail(stmt, rc, erc);
                 }
                 used_batch = 0;
             }
         }
-        if (BS_UNLIKELY(!stmt->readonly || stmt->ncol == 0)) db->write_epoch++;
         if (rc == BSQLITE_DONE && (out_applied & BS_BAS_OUT_CLEAN_DONE)) {
             stmt->step_state = BS_STEP_CLEAN_DONE;
             stmt->clean_done_epoch = db->reset_epoch;
@@ -2920,27 +2968,19 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
                 if (BS_UNLIKELY(out_status != BS_DRAIN_ROWS &&
                                 out_status != BS_DRAIN_ROWS_STEP_NEXT && !eager_ok)) {
                     bs_clear_batch(b);
-                    stmt->on_row = BS_ROW_NONE;
-                    stmt->step_state = BS_STEP_OTHER;
-                    bs_flush_col_dirty(stmt);
-                    return bs_set_simple_err(db, SQLITE_INTERNAL, "invalid batch row descriptor");
+                    return bs_step_one_bad(stmt, "invalid batch row descriptor");
                 }
-                if (BS_LIKELY(bs_install_batch_rows(stmt, b, out_rows, out_bytes, out_status, db->write_epoch))) {
+                if (BS_LIKELY(bs_install_batch_rows(stmt, b, out_rows, out_bytes,
+                                                    out_status, db->write_epoch))) {
                     if (eager_ok) db->deferred_done_stmt = stmt;
                     return SQLITE_ROW;
                 }
                 bs_clear_batch(b);
-                stmt->on_row = BS_ROW_NONE;
-                stmt->step_state = BS_STEP_OTHER;
-                bs_flush_col_dirty(stmt);
-                return bs_set_simple_err(db, SQLITE_INTERNAL, "invalid batch row descriptor");
+                return bs_step_one_bad(stmt, "invalid batch row descriptor");
             }
             if (BS_UNLIKELY(out_bytes != 0u || out_status == BS_DRAIN_ROWS_CLEAN_DONE)) {
                 bs_clear_batch(b);
-                stmt->on_row = BS_ROW_NONE;
-                stmt->step_state = BS_STEP_OTHER;
-                bs_flush_col_dirty(stmt);
-                return bs_set_simple_err(db, SQLITE_INTERNAL, "invalid batch row descriptor");
+                return bs_step_one_bad(stmt, "invalid batch row descriptor");
             }
             if (out_status == BS_DRAIN_NEED_BYTES && !b->bytes) {
                 uint8_t *nb = (uint8_t *)malloc(BS_BATCH_BYTES_CAP);
@@ -2952,7 +2992,6 @@ BS_NOINLINE static int bs_step_pending_fast(sqlite3_stmt *stmt, uint8_t on) {
         }
         bs_advance_on_row(stmt, on, rc);
         bs_flush_col_dirty(stmt);
-        if (rc == BSQLITE_DONE) stmt->meta_refresh = 1;
         return (int)rc;
     }
     if (all_applied && BS_UNLIKELY(!stmt->readonly || stmt->ncol == 0)) db->write_epoch++;
@@ -3017,7 +3056,7 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
                 int32_t irrc = bsqlite_reset(stmt->handle);
                 if (irrc == BSQLITE_TRAP) trapped = 1;
                 stmt->step_state = (irrc == BSQLITE_OK) ? BS_STEP_READY : BS_STEP_OTHER;
-                if (irrc != BSQLITE_TRAP) stmt->meta_refresh = 1;
+                if (irrc != BSQLITE_TRAP) bs_arm_meta_refresh(stmt);
                 stmt->on_row = BS_ROW_NONE;
                 stmt->batch_misses = 0;
             }
@@ -3091,7 +3130,7 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
          * reset preserves bound parameters and re-arms the statement for retry. */
         int32_t rrc = bsqlite_reset(stmt->handle);
         stmt->step_state = (rrc == BSQLITE_OK) ? BS_STEP_READY : BS_STEP_OTHER;
-        if (rrc != BSQLITE_TRAP) stmt->meta_refresh = 1;
+        if (rrc != BSQLITE_TRAP) bs_arm_meta_refresh(stmt);
         bs_flush_col_dirty(stmt);
         if (BS_UNLIKELY(rrc != BSQLITE_OK && rrc != BSQLITE_FILE_BUSY)) {
             rc = rrc;
@@ -3099,19 +3138,8 @@ BS_NOINLINE static int bs_step_slow(sqlite3_stmt *stmt) {
         }
     }
     if (BS_LIKELY(rc >= BSQLITE_ROW)) {
-        if (BS_UNLIKELY(stmt->meta_refresh)) {
-            int mrc = bs_refresh_stmt_meta_locked(stmt);
-            if (BS_UNLIKELY(mrc != SQLITE_OK)) {
-                ret = bs_step_meta_fail(stmt, mrc);
-                if (locked) (void)pthread_mutex_unlock(&db->db_mtx.mtx);
-                return ret;
-            }
-        }
-        bs_advance_on_row(stmt, prev_on, rc);
-        bs_flush_col_dirty(stmt);
-        if (rc == BSQLITE_DONE) stmt->meta_refresh = 1;
-        if (BS_UNLIKELY(db->errmsg_dirty)) bs_clear_err_slow(db);
-        ret = (int)rc;
+        ret = bs_step_finish_locked(stmt, prev_on, rc, 0, 0u);
+        if (BS_UNLIKELY(ret >= SQLITE_ROW && db->errmsg_dirty)) bs_clear_err_slow(db);
     } else {
         ret = bs_step_err(stmt, rc);
     }
@@ -3151,7 +3179,6 @@ BS_EXPORT int sqlite3_step(sqlite3_stmt *stmt) {
                 db->reset_epoch++;
                 stmt->step_state = BS_STEP_CLEAN_DONE;
                 stmt->clean_done_epoch = db->reset_epoch;
-                stmt->meta_refresh = 1;
                 bs_flush_col_dirty(stmt);
                 return SQLITE_DONE;
             }
@@ -3180,20 +3207,15 @@ BS_EXPORT int sqlite3_step(sqlite3_stmt *stmt) {
         if (BS_UNLIKELY(!stmt->readonly || stmt->ncol == 0)) db->write_epoch++;
         db->reset_epoch++;
         if (BS_LIKELY(rc >= BSQLITE_ROW)) {
-            if (BS_UNLIKELY(stmt->meta_refresh)) {
-                int mrc = bs_refresh_stmt_meta_locked(stmt);
-                if (BS_UNLIKELY(mrc != SQLITE_OK)) return bs_step_meta_fail(stmt, mrc);
-            }
+            int ret = bs_step_finish_locked(stmt, on, rc, 1, out_applied);
+            if (BS_UNLIKELY(ret < SQLITE_ROW)) return ret;
             if (rc == BSQLITE_DONE && (out_applied & BS_BAS_OUT_CLEAN_DONE)) {
                 stmt->step_state = BS_STEP_CLEAN_DONE;
                 stmt->clean_done_epoch = db->reset_epoch;
             } else {
                 stmt->step_state = BS_STEP_OTHER;
             }
-            bs_advance_on_row(stmt, on, rc);
-            bs_flush_col_dirty(stmt);
-            if (rc == BSQLITE_DONE) stmt->meta_refresh = 1;
-            return (int)rc;
+            return ret;
         }
         if (BS_UNLIKELY(rc == BSQLITE_OK)) {
             return bs_step_one_bad(stmt, "invalid step result");
@@ -3205,14 +3227,7 @@ BS_EXPORT int sqlite3_step(sqlite3_stmt *stmt) {
     stmt->db->reset_epoch++;
     stmt->step_state = BS_STEP_OTHER;
     if (BS_LIKELY(rc >= BSQLITE_ROW)) {
-        if (BS_UNLIKELY(stmt->meta_refresh)) {
-            int mrc = bs_refresh_stmt_meta_locked(stmt);
-            if (BS_UNLIKELY(mrc != SQLITE_OK)) return bs_step_meta_fail(stmt, mrc);
-        }
-        bs_advance_on_row(stmt, on, rc);
-        bs_flush_col_dirty(stmt);
-        if (rc == BSQLITE_DONE) stmt->meta_refresh = 1;
-        return (int)rc;
+        return bs_step_finish_locked(stmt, on, rc, 0, 0u);
     }
     return bs_step_err(stmt, rc);
 }
@@ -3256,7 +3271,7 @@ BS_NOINLINE static int bs_reset_slow(sqlite3_stmt *stmt) {
     stmt->batch_misses = 0;
     if (rc == BSQLITE_OK) stmt->step_state = BS_STEP_READY;
     else if (rc != BSQLITE_BUSY) stmt->step_state = BS_STEP_OTHER;
-    if (rc != BSQLITE_TRAP) stmt->meta_refresh = 1;
+    if (rc != BSQLITE_TRAP) bs_arm_meta_refresh(stmt);
     bs_flush_col_dirty(stmt);
     if (BS_UNLIKELY(bs_is_interrupted(db))) {
         bs_maybe_clear_interrupt_locked(db);
@@ -3289,7 +3304,7 @@ BS_EXPORT int sqlite3_reset(sqlite3_stmt *stmt) {
         stmt->batch_misses = 0;
         bs_flush_col_dirty(stmt);
         stmt->pending_flags = BS_PEND_RESET;
-        stmt->meta_refresh = 1;
+        bs_arm_meta_refresh(stmt);
         bs_pending_reset_link(stmt->db, stmt);
         return SQLITE_OK;
     }
@@ -4038,7 +4053,12 @@ BS_EXPORT int sqlite3_clear_bindings(sqlite3_stmt *stmt) {
 /* ---------- Columns ---------- */
 
 BS_EXPORT int sqlite3_column_count(sqlite3_stmt *stmt) {
-    return stmt ? stmt->ncol : 0;
+    if (!stmt) return 0;
+    sqlite3 *db = stmt->db;
+    bs_lock(db);
+    int n = stmt->ncol;
+    bs_unlock(db);
+    return n;
 }
 
 BS_EXPORT int sqlite3_data_count(sqlite3_stmt *stmt) {
@@ -4226,7 +4246,8 @@ BS_NOINLINE static sqlite3_int64 bs_col_i64_slow(sqlite3_stmt *stmt, int iCol) {
     if (locked) (void)pthread_mutex_lock(&db->db_mtx.mtx);
     sqlite3_int64 out = 0;
     uint8_t on = stmt->on_row;
-    if (BS_LIKELY(on && !db->trapped)) {
+    if (BS_LIKELY(on && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         if (BS_UNLIKELY(on == BS_ROW_BATCH)) {
             out = bs_batch_col_i64_slow(stmt->batch, iCol);
         } else {
@@ -4240,10 +4261,11 @@ BS_NOINLINE static sqlite3_int64 bs_col_i64_slow(sqlite3_stmt *stmt, int iCol) {
 }
 
 BS_EXPORT sqlite3_int64 sqlite3_column_int64(sqlite3_stmt *stmt, int iCol) {
-    if (BS_UNLIKELY(!stmt || (unsigned int)iCol >= (unsigned int)stmt->ncol)) return 0;
+    if (BS_UNLIKELY(!stmt)) return 0;
     if (BS_UNLIKELY(bs_fast_flags(stmt->db) != 0)) {
         return bs_col_i64_slow(stmt, iCol);
     }
+    if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return 0;
     uint8_t on = stmt->on_row;
     if (on == BS_ROW_BATCH) {
         return bs_batch_col_i64(stmt->batch, iCol);
@@ -4267,7 +4289,8 @@ BS_NOINLINE static double bs_col_dbl_slow(sqlite3_stmt *stmt, int iCol) {
     if (locked) (void)pthread_mutex_lock(&db->db_mtx.mtx);
     double out = 0.0;
     uint8_t on = stmt->on_row;
-    if (BS_LIKELY(on && !db->trapped)) {
+    if (BS_LIKELY(on && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         if (BS_UNLIKELY(on == BS_ROW_BATCH)) {
             out = bs_batch_col_dbl_locked(stmt, iCol);
         } else {
@@ -4281,10 +4304,11 @@ BS_NOINLINE static double bs_col_dbl_slow(sqlite3_stmt *stmt, int iCol) {
 }
 
 BS_EXPORT double sqlite3_column_double(sqlite3_stmt *stmt, int iCol) {
-    if (BS_UNLIKELY(!stmt || (unsigned int)iCol >= (unsigned int)stmt->ncol)) return 0.0;
+    if (BS_UNLIKELY(!stmt)) return 0.0;
     if (BS_UNLIKELY(bs_fast_flags(stmt->db) != 0)) {
         return bs_col_dbl_slow(stmt, iCol);
     }
+    if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return 0.0;
     uint8_t on = stmt->on_row;
     if (on == BS_ROW_BATCH) {
         const bs_row_batch *b = stmt->batch;
@@ -4310,14 +4334,18 @@ BS_EXPORT double sqlite3_column_double(sqlite3_stmt *stmt, int iCol) {
 }
 
 BS_EXPORT int sqlite3_column_type(sqlite3_stmt *stmt, int iCol) {
-    if (BS_UNLIKELY(!stmt || (unsigned int)iCol >= (unsigned int)stmt->ncol)) return SQLITE_NULL;
-    if (bs_fast_flags(stmt->db) == 0 && stmt->on_row == BS_ROW_BATCH) {
-        return (int)stmt->batch->tags[stmt->batch->row_off + (uint32_t)iCol];
+    if (BS_UNLIKELY(!stmt)) return SQLITE_NULL;
+    if (bs_fast_flags(stmt->db) == 0) {
+        if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return SQLITE_NULL;
+        if (stmt->on_row == BS_ROW_BATCH) {
+            return (int)stmt->batch->tags[stmt->batch->row_off + (uint32_t)iCol];
+        }
     }
     sqlite3 *db = stmt->db;
     bs_lock(db);
     uint8_t on = stmt->on_row;
-    if (BS_UNLIKELY(!on || db->trapped)) {
+    if (BS_UNLIKELY(!on || db->trapped ||
+                    (unsigned int)iCol >= (unsigned int)stmt->ncol)) {
         bs_unlock(db);
         return SQLITE_NULL;
     }
@@ -4436,23 +4464,28 @@ BS_NOINLINE static int bs_batch_col_bytes_locked(sqlite3_stmt *stmt, int iCol) {
 }
 
 BS_EXPORT const unsigned char *sqlite3_column_text(sqlite3_stmt *stmt, int iCol) {
-    if (BS_UNLIKELY(!stmt || (unsigned int)iCol >= (unsigned int)stmt->ncol)) return NULL;
-    if (bs_fast_flags(stmt->db) == 0 && stmt->on_row == BS_ROW_BATCH) {
-        const bs_row_batch *b = stmt->batch;
-        uint32_t idx = b->row_off + (uint32_t)iCol;
-        uint8_t tag = b->tags[idx];
-        if (BS_LIKELY(tag == SQLITE_TEXT || tag == SQLITE_BLOB)) {
-            uint64_t raw = b->vals[idx];
-            uint32_t len = (uint32_t)raw;
-            return len ? (const unsigned char *)(b->bytes + (uint32_t)(raw >> 32)) : bs_empty_text;
+    if (BS_UNLIKELY(!stmt)) return NULL;
+    if (bs_fast_flags(stmt->db) == 0) {
+        if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return NULL;
+        if (stmt->on_row == BS_ROW_BATCH) {
+            const bs_row_batch *b = stmt->batch;
+            uint32_t idx = b->row_off + (uint32_t)iCol;
+            uint8_t tag = b->tags[idx];
+            if (BS_LIKELY(tag == SQLITE_TEXT || tag == SQLITE_BLOB)) {
+                uint64_t raw = b->vals[idx];
+                uint32_t len = (uint32_t)raw;
+                return len ? (const unsigned char *)(b->bytes + (uint32_t)(raw >> 32))
+                           : bs_empty_text;
+            }
+            if (tag == SQLITE_NULL) return NULL;
         }
-        if (tag == SQLITE_NULL) return NULL;
     }
     sqlite3 *db = stmt->db;
     bs_lock(db);
     const unsigned char *res = NULL;
     uint8_t on = stmt->on_row;
-    if (BS_LIKELY(on && !db->trapped)) {
+    if (BS_LIKELY(on && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         if (BS_UNLIKELY(on == BS_ROW_BATCH)) {
             res = bs_batch_col_text_locked(stmt, iCol);
         } else {
@@ -4467,23 +4500,27 @@ BS_EXPORT const unsigned char *sqlite3_column_text(sqlite3_stmt *stmt, int iCol)
 }
 
 BS_EXPORT const void *sqlite3_column_blob(sqlite3_stmt *stmt, int iCol) {
-    if (BS_UNLIKELY(!stmt || (unsigned int)iCol >= (unsigned int)stmt->ncol)) return NULL;
-    if (bs_fast_flags(stmt->db) == 0 && stmt->on_row == BS_ROW_BATCH) {
-        const bs_row_batch *b = stmt->batch;
-        uint32_t idx = b->row_off + (uint32_t)iCol;
-        uint8_t tag = b->tags[idx];
-        if (BS_LIKELY(tag == SQLITE_BLOB || tag == SQLITE_TEXT)) {
-            uint64_t raw = b->vals[idx];
-            uint32_t len = (uint32_t)raw;
-            return len ? (const void *)(b->bytes + (uint32_t)(raw >> 32)) : NULL;
+    if (BS_UNLIKELY(!stmt)) return NULL;
+    if (bs_fast_flags(stmt->db) == 0) {
+        if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return NULL;
+        if (stmt->on_row == BS_ROW_BATCH) {
+            const bs_row_batch *b = stmt->batch;
+            uint32_t idx = b->row_off + (uint32_t)iCol;
+            uint8_t tag = b->tags[idx];
+            if (BS_LIKELY(tag == SQLITE_BLOB || tag == SQLITE_TEXT)) {
+                uint64_t raw = b->vals[idx];
+                uint32_t len = (uint32_t)raw;
+                return len ? (const void *)(b->bytes + (uint32_t)(raw >> 32)) : NULL;
+            }
+            if (tag == SQLITE_NULL) return NULL;
         }
-        if (tag == SQLITE_NULL) return NULL;
     }
     sqlite3 *db = stmt->db;
     bs_lock(db);
     const void *res = NULL;
     uint8_t on = stmt->on_row;
-    if (BS_LIKELY(on && !db->trapped)) {
+    if (BS_LIKELY(on && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         if (BS_UNLIKELY(on == BS_ROW_BATCH)) {
             res = bs_batch_col_blob_locked(stmt, iCol);
         } else {
@@ -4498,21 +4535,25 @@ BS_EXPORT const void *sqlite3_column_blob(sqlite3_stmt *stmt, int iCol) {
 }
 
 BS_EXPORT int sqlite3_column_bytes(sqlite3_stmt *stmt, int iCol) {
-    if (BS_UNLIKELY(!stmt || (unsigned int)iCol >= (unsigned int)stmt->ncol)) return 0;
-    if (bs_fast_flags(stmt->db) == 0 && stmt->on_row == BS_ROW_BATCH) {
-        const bs_row_batch *b = stmt->batch;
-        uint32_t idx = b->row_off + (uint32_t)iCol;
-        uint8_t tag = b->tags[idx];
-        if (BS_LIKELY(tag == SQLITE_TEXT || tag == SQLITE_BLOB)) {
-            return (int)(uint32_t)b->vals[idx];
+    if (BS_UNLIKELY(!stmt)) return 0;
+    if (bs_fast_flags(stmt->db) == 0) {
+        if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return 0;
+        if (stmt->on_row == BS_ROW_BATCH) {
+            const bs_row_batch *b = stmt->batch;
+            uint32_t idx = b->row_off + (uint32_t)iCol;
+            uint8_t tag = b->tags[idx];
+            if (BS_LIKELY(tag == SQLITE_TEXT || tag == SQLITE_BLOB)) {
+                return (int)(uint32_t)b->vals[idx];
+            }
+            if (tag == SQLITE_NULL) return 0;
         }
-        if (tag == SQLITE_NULL) return 0;
     }
     sqlite3 *db = stmt->db;
     bs_lock(db);
     int res = 0;
     uint8_t on = stmt->on_row;
-    if (BS_LIKELY(on && !db->trapped)) {
+    if (BS_LIKELY(on && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         if (BS_UNLIKELY(on == BS_ROW_BATCH)) {
             res = bs_batch_col_bytes_locked(stmt, iCol);
         } else {
@@ -4528,45 +4569,33 @@ BS_EXPORT int sqlite3_column_bytes(sqlite3_stmt *stmt, int iCol) {
 
 static char *bs_fetch_col_meta(sqlite3_stmt *stmt, int iCol, bs_meta_fn fn, int empty_is_null) {
     uint8_t tmp[128];
-    uint64_t needed = 0;
-    int32_t rc = fn(stmt->handle, (uint32_t)iCol, tmp, sizeof(tmp) - 1, &needed);
-    if (BS_UNLIKELY(rc != BSQLITE_OK)) {
-        (void)bs_record_err(stmt->db, stmt->handle, rc);
+    const uint8_t *ptr = NULL;
+    size_t len = 0;
+    uint64_t need = 0;
+    char *heap = NULL;
+    if (BS_UNLIKELY(bs_read_col_meta_locked(stmt, iCol, fn, tmp, sizeof(tmp),
+                                            &ptr, &len, &need, &heap) != SQLITE_OK)) {
         return NULL;
     }
-    if (needed == 0 && empty_is_null) {
+    if (len == 0 && empty_is_null) {
+        free(heap);
         return bs_empty_decl_sentinel;
     }
-    if (needed >= (uint64_t)SIZE_MAX) {
-        (void)bs_set_simple_err(stmt->db, SQLITE_NOMEM, "out of memory");
-        return NULL;
-    }
-    char *out = (char *)malloc((size_t)needed + 1);
+    char *out = heap ? heap : (char *)malloc(len + 1u);
     if (!out) {
         (void)bs_set_simple_err(stmt->db, SQLITE_NOMEM, "out of memory");
         return NULL;
     }
-    if (needed < sizeof(tmp)) {
-        if (needed > 0) memcpy(out, tmp, (size_t)needed);
-    } else {
-        uint64_t needed2 = 0;
-        rc = fn(stmt->handle, (uint32_t)iCol, (uint8_t *)out, (size_t)needed, &needed2);
-        if (BS_UNLIKELY(rc != BSQLITE_OK)) {
-            free(out);
-            (void)bs_record_err(stmt->db, stmt->handle, rc);
-            return NULL;
-        }
-        if (needed2 < needed) needed = needed2;
-    }
-    out[needed] = '\0';
+    if (!heap && len > 0) memcpy(out, ptr, len);
+    out[len] = '\0';
     return out;
 }
 
 BS_EXPORT const char *sqlite3_column_name(sqlite3_stmt *stmt, int N) {
-    if (!stmt || N < 0 || N >= stmt->ncol) return NULL;
+    if (!stmt || N < 0) return NULL;
     sqlite3 *db = stmt->db;
     bs_lock(db);
-    if (db->trapped) {
+    if (db->trapped || N >= stmt->ncol) {
         bs_unlock(db);
         return NULL;
     }
@@ -4587,10 +4616,10 @@ BS_EXPORT const char *sqlite3_column_name(sqlite3_stmt *stmt, int N) {
 }
 
 BS_EXPORT const char *sqlite3_column_decltype(sqlite3_stmt *stmt, int N) {
-    if (!stmt || N < 0 || N >= stmt->ncol) return NULL;
+    if (!stmt || N < 0) return NULL;
     sqlite3 *db = stmt->db;
     bs_lock(db);
-    if (db->trapped) {
+    if (db->trapped || N >= stmt->ncol) {
         bs_unlock(db);
         return NULL;
     }
@@ -4826,7 +4855,12 @@ BS_EXPORT int sqlite3_error_offset(sqlite3 *db) {
 }
 
 BS_EXPORT int sqlite3_stmt_readonly(sqlite3_stmt *stmt) {
-    return stmt ? (int)stmt->readonly : 1;
+    if (!stmt) return 1;
+    sqlite3 *db = stmt->db;
+    bs_lock(db);
+    int ro = (int)stmt->readonly;
+    bs_unlock(db);
+    return ro;
 }
 
 BS_EXPORT int sqlite3_stmt_busy(sqlite3_stmt *stmt) {
@@ -5601,11 +5635,12 @@ BS_EXPORT char *sqlite3_expanded_sql(sqlite3_stmt *pStmt) {
 /* ---------- Tier 1: Unprotected sqlite3_value ---------- */
 
 BS_EXPORT sqlite3_value *sqlite3_column_value(sqlite3_stmt *stmt, int iCol) {
-    if (BS_UNLIKELY(!stmt || (unsigned int)iCol >= (unsigned int)stmt->ncol)) return NULL;
+    if (BS_UNLIKELY(!stmt)) return NULL;
     sqlite3 *db = stmt->db;
     bs_lock(db);
     sqlite3_value *res = NULL;
-    if (BS_LIKELY(stmt->on_row && !db->trapped)) {
+    if (BS_LIKELY(stmt->on_row && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         bs_col_buf *slot = &stmt->cols[iCol];
         slot->val.stmt = stmt;
         slot->val.col = iCol;
@@ -5647,11 +5682,11 @@ BS_EXPORT int sqlite3_value_bytes16(sqlite3_value *v) {
     if (!v || !v->stmt) return 0;
     sqlite3_stmt *stmt = v->stmt;
     int iCol = v->col;
-    if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return 0;
     sqlite3 *db = stmt->db;
     bs_lock(db);
     int res = 0;
-    if (BS_LIKELY(stmt->on_row && !db->trapped)) {
+    if (BS_LIKELY(stmt->on_row && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         bs_col_buf *slot = bs_col_fetch(stmt, iCol, 0u);
         if (slot && slot->type != SQLITE_NULL) {
             if (slot->type == SQLITE_BLOB) {
@@ -5735,11 +5770,11 @@ BS_EXPORT int sqlite3_value_numeric_type(sqlite3_value *v) {
     if (!v || !v->stmt) return SQLITE_NULL;
     sqlite3_stmt *stmt = v->stmt;
     int iCol = v->col;
-    if (BS_UNLIKELY((unsigned int)iCol >= (unsigned int)stmt->ncol)) return SQLITE_NULL;
     sqlite3 *db = stmt->db;
     bs_lock(db);
     int res = SQLITE_NULL;
-    if (BS_LIKELY(stmt->on_row && !db->trapped)) {
+    if (BS_LIKELY(stmt->on_row && !db->trapped &&
+                  (unsigned int)iCol < (unsigned int)stmt->ncol)) {
         uint32_t kind = SQLITE_NULL;
         int have_kind = 0;
         if (stmt->on_row == BS_ROW_BATCH) {
@@ -6723,18 +6758,14 @@ static int bs_reprepare_idle_stmts_locked(sqlite3 *db, int expire_ts) {
                 continue;
             }
         } else {
-            bs_free_str_array(s->col_names, s->ncol);
-            s->col_names = NULL;
-            bs_free_str_array(s->col_decls, s->ncol);
-            s->col_decls = NULL;
+            bs_drop_col_meta(s);
         }
         s->readonly = (ro != 0) ? 1 : 0;
         s->step_state = BS_STEP_READY;
         s->has_seen_row = 0;
         s->clean_done_epoch = 0;
         s->pending_flags = 0;
-        s->meta_refresh = 1;
-        s->meta_write_epoch = db->write_epoch;
+        s->meta_refresh = BS_META_ARMED;
         s->handle = nh;
     }
     return SQLITE_OK;

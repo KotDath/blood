@@ -579,6 +579,7 @@ priv fn rebind(mut s: Session, mut st: Statement, form: ReadForm) needs { std.sy
     apply_prepared_trusted_schema(mut s, next)
     next.source = std.mem.replace(mut st.plan.source, "")
     st.plan = move next
+    st.meta_rebound = true
 }
 
 /// The read rules have run. Only an overflow or an unclassified key needs

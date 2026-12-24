@@ -1046,6 +1046,15 @@ test "ffi bind_and_step validates framing and fuses reset bind step" {
         assert c_bs_column_int64(vsel, 2, mut l0) == ABI_OK && l0 == 0i64
         assert c_bs_column_int64(vsel, 3, mut l1) == ABI_OK && l1 == 0i64
 
+        // BAS_OUT_REBOUND fires once on the first step after DDL rebind, then clears.
+        let rstep = BAS_FLAG_RESET_FIRST | BAS_FLAG_STEP
+        assert call_child(vsel, .Reset) == ABI_OK
+        assert api_exec(db, b"ALTER TABLE bs ADD COLUMN e INTEGER DEFAULT 42") == ABI_OK
+        assert bind_and_step_child(vsel, rstep, q.view_of(), mut out) == ABI_ROW
+        assert (out & BAS_OUT_REBOUND) != 0
+        assert bind_and_step_child(vsel, rstep, q.view_of(), mut out) == ABI_ROW
+        assert (out & BAS_OUT_REBOUND) == 0
+
         assert call_child(vsel, .Finish) == ABI_OK
 
         // PRAGMA bsqlite_fast_paths = 0 clears BAS_OUT_CLEAN_DONE on subsequent DONE steps.

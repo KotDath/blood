@@ -53,6 +53,7 @@ pub linear struct Statement {
     priv rb_kind: DrainBufKind = .Int2,
     priv rb_has_keys: bool = false,
     priv eager_done: bool = false,
+    priv meta_rebound: bool = false,
     priv rb_start_rem: u64 = 0,
     priv rb_start_last: Option<i64> = .None,
     priv rb_start_leaf: Option<CursorLeaf> = .None,
