@@ -3,52 +3,31 @@
 /// (implemented in `near_bound_index.blood`).
 namespace blood.resolve
 
-/// Sentinel index for empty intrusive hash-bucket chains.
-priv const NEAR_NONE: u32 = 0xFFFF_FFFFu32
-
 /// Maximum suggestions returned in one `did you mean` message.
 priv const NEAR_MAX_SHOWN: u64 = 3
-
-/// Maximum unique displays retained per `(leaf, realm)` entry (one extra so skipping
-/// `display == acc.name` still leaves `NEAR_MAX_SHOWN` sorted spellings).
-priv const NEAR_TOP_CAP: u64 = 4
 
 /// Distinct cache misses before promoting a large candidate slice to `NearBoundIndex`
 /// (the index is built on the `NEAR_INDEX_MIN_MISSES + 1`-th distinct miss).
 priv const NEAR_INDEX_MIN_MISSES: u64 = 4
 
-/// Minimum candidate keys before building `NearBoundIndex`.
+/// Minimum unfiltered candidate keys before building `NearBoundIndex`.
 priv const NEAR_INDEX_MIN_KEYS: u64 = 64
 
-/// Bucket length above which a probed half-leaf bucket lazily splits its unmatched half.
-priv const NEAR_SUB_BUCKET_MIN: u64 = 64
-
-/// Maximum recursive half-split depth for oversized buckets.
-priv const NEAR_MAX_SPLIT_DEPTH: u64 = 12
-
-/// Total `SplitNode.items` budget as a multiple of distinct leaves (with a small floor) so
-/// recursive two-half splits remain strictly `O(N)` in memory.
-priv const NEAR_SUB_ITEMS_FACTOR: u64 = 4
-priv const NEAR_SUB_ITEMS_FLOOR: u64 = 4096
-
-/// Hash-domain multiplier used to separate length and side tags cleanly.
-priv const NEAR_HASH_MIX: u64 = 0x9E37_79B9_7F4A_7C15u64
+/// Upper bound matching `std.Map`'s `MAP_MAX_LOAD` (strictly below `std.u32.MAX`), so neither
+/// intrusive `u32` bucket sentinels nor `Map` capacity limits can be reached.
+priv const NEAR_MAX_INDEX_KEYS: u64 = 0xE000_0000
 
 /// Whether `std.rt` bindings may appear in suggestions for the failing site's realm.
 @derive(Copy)
 priv enum NearStdRt { Allow, Hide }
 
-/// Whether a binding key displays identically to its stored text or needs decoding.
-@derive(Copy)
-priv enum KeyShape { Plain, Encoded }
-
 /// Whether every query against a `NearBoundCache` shares one file path or may vary per query.
 @derive(Copy)
 priv enum NearCacheScope { FixedPath, PerQuery }
 
-/// Which half of a candidate leaf a bucket indexes.
-@derive(Copy, Eq, std.Hash)
-priv enum HalfSide { Left, Right }
+/// Whether `~priv:` keys have already been bucketed into `NearBoundCache.priv_by_path`.
+@derive(Copy)
+priv enum PrivScan { Pending, Done }
 
 /// Match tier stored in a cached suggestion entry.
 @derive(Copy)
@@ -65,28 +44,25 @@ priv struct NearCached {
 /// Shared by resolver `Session`s and cold `UnboundName` enrichment so both reuse the same
 /// threshold, caching, and indexing rules.
 pub struct NearBoundCache {
-    priv scope: NearCacheScope = NearCacheScope.PerQuery
-    priv ready: bool = false
-    priv priv_scanned: bool = false
-    priv key_count: u64 = 0
-    priv fixed_path: str = ""
+    priv scope: NearCacheScope = .PerQuery
+    priv priv_scan: PrivScan = .Pending
     priv misses: u64 = 0
     priv cache_hide: Map<str, NearCached> = Map.new()
     priv cache_allow: Map<str, NearCached> = Map.new()
     priv priv_by_path: Map<str, Vec<u32>> = Map.new()
-    priv index: Vec<NearBoundIndex> = []
+    priv index: Option<Box<NearBoundIndex>> = .None
 }
 
 /// Create a `NearBoundCache` whose queries may come from different file paths.
 /// Non-private keys are cached and indexed across queries; any `~priv:` keys are bucketed by
 /// decoded owner path so only the querying file's own private keys are inspected.
-pub fn near_bound_cache_new() -> NearBoundCache {
+pub fn NearBoundCache.new() -> NearBoundCache {
     NearBoundCache {}
 }
 
 /// Create a `NearBoundCache` scoped to a single file path (resolver `Session`).
 priv fn near_bound_cache_fixed() -> NearBoundCache {
-    NearBoundCache { scope: NearCacheScope.FixedPath }
+    NearBoundCache { scope: .FixedPath }
 }
 
 /// The accumulator behind every `did you mean` hint: the written name's leaf plus the bound
@@ -112,10 +88,10 @@ pub fn near_bound_new(
 ) -> NearBound {
     let leaf = name[near_last_dot_start(name)..name.len()].clone()
     let retired = retired_std_replacement(name)
-    let std_rt = if in_std_realm_trusted(ns, bind_ns, path, trust) {
-        NearStdRt.Allow
+    let std_rt: NearStdRt = if in_std_realm_trusted(ns, bind_ns, path, trust) {
+        .Allow
     } else {
-        NearStdRt.Hide
+        .Hide
     }
     NearBound { name: name.clone(), leaf, path: path.clone(), std_rt, retired }
 }
@@ -143,25 +119,38 @@ priv fn retired_std_replacement(name: str) -> str {
 
 pub fn near_bound_offer(mut acc: NearBound, key: str) {
     if acc.name == "" || acc.retired != "" { return }
-    let label_lo: u64 = if blood.ingest.vis_is_private(key) {
-        let bytes: [u8] = key
-        let .Some((_, colon)) = blood.ingest.vis_bytes_split(bytes, 0, key.len()) else {
-            return
-        }
-        colon + 1
+    if blood.ingest.vis_is_private(key) {
+        let .Some((start, colon)) = split_private_key(key) else { return }
+        offer_private_key(mut acc, key, start, colon)
     } else {
-        0
+        let key_leaf = key[near_label_leaf_start(key)..key.len()]
+        let is_exact = key_leaf == acc.leaf
+        if !is_exact && (acc.found.len() > 0 || !within_one_edit(key_leaf, acc.leaf)) { return }
+        offer_matched_label(mut acc, key, 0, if is_exact { .Exact } else { .Near })
     }
-    let label = key[label_lo..key.len()]
-    let leaf_lo = near_label_leaf_start(label)
-    let key_leaf = label[leaf_lo..label.len()]
+}
+
+/// Check an already-split `~priv:` key against `acc` using its `(start, colon)` offsets.
+priv fn offer_private_key(mut acc: NearBound, key: str, start: u64, colon: u64) {
+    let label_from = colon + 1
+    let label = key[label_from..key.len()]
+    let key_leaf = label[near_label_leaf_start(label)..label.len()]
     let is_exact = key_leaf == acc.leaf
     if !is_exact && (acc.found.len() > 0 || !within_one_edit(key_leaf, acc.leaf)) { return }
-    if !near_in_scope_path(acc.path, key) { return }
-    let display = near_display_name(key)
+    if !near_encoded_path_matches(acc.path, key[start..colon]) { return }
+    offer_matched_label(mut acc, key, label_from, if is_exact { .Exact } else { .Near })
+}
+
+/// Record `key[label_from..]` whose leaf already matched `acc.leaf` and passed scope.
+priv fn offer_matched_label(mut acc: NearBound, key: str, label_from: u64, kind: NearMatchKind) {
+    let display = near_display_name_from_slice(key, label_from)
     if display == acc.name { return }
-    if acc.std_rt is .Hide && near_is_std_rt(display) { return }
-    if is_exact { acc.found.push(move display) } else { acc.near.push(move display) }
+    if acc.std_rt is .Hide && is_std_rt_path(display, "") { return }
+    match kind {
+        .Exact => acc.found.push(move display)
+        .Near => acc.near.push(move display)
+        .Empty => ()
+    }
 }
 
 /// Offer a suggestion already accepted by an earlier pass (a same-file `priv` or a permitted
@@ -211,50 +200,40 @@ priv fn near_bound_mut(mut c: Ctx, name: str) -> str {
     if name == "" { return "" }
     let retired = retired_std_replacement(name)
     if retired != "" { return retired }
-    let cache = if c.near_cache.len() > 0 {
-        c.near_cache.pop() ?? near_bound_cache_fixed()
-    } else {
-        near_bound_cache_fixed()
+    let slot = std.mem.take(mut c.near_cache)
+    let boxed = match move slot {
+        .Some(b) => move b
+        .None => Box.new(near_bound_cache_fixed())
     }
+    let cache = boxed.take()
     let acc = near_bound_new(name, c.path, c.ns, c.trust, c.self_key.bind_ns)
-    near_bound_cache_offer(mut cache, c.names.bindings.keys_view(), mut acc, { _ => true })
-    c.near_cache.push(move cache)
+    cache.offer(c.names.bindings.keys_view(), mut acc, { _ => true })
+    boxed.set(move cache)
+    c.near_cache = .Some(move boxed)
     near_bound_finish(acc)
 }
 
 /// Offer all keys matching `include(ki)` from `keys` into `acc`, reusing cached results and
-/// building a lazy `NearBoundIndex` once distinct misses exceed `NEAR_INDEX_MIN_MISSES`.
-/// Callers must keep `keys` and the set admitted by `include` invariant for one cache instance.
-pub fn near_bound_cache_offer(
+/// building a lazy `NearBoundIndex` once distinct `(std_rt, name)` misses exceed
+/// `NEAR_INDEX_MIN_MISSES` and unfiltered `keys.len()` is at least `NEAR_INDEX_MIN_KEYS`.
+/// Callers must keep `keys`, the set admitted by `include`, and (for `FixedPath`) `acc.path`
+/// invariant for one cache instance.
+pub fn NearBoundCache.offer(
     mut cache: NearBoundCache,
     keys: [str],
     mut acc: NearBound,
     include: u64 -> bool,
 ) {
     if acc.name == "" || acc.retired != "" { return }
-    if keys.len() >= NEAR_NONE.to_u64() {
+    if keys.len() >= NEAR_MAX_INDEX_KEYS {
         for ki in 0..keys.len() {
             if include(ki) { near_bound_offer(mut acc, keys[ki]) }
         }
         return
     }
-    let stale = if cache.ready {
-        match cache.scope {
-            .FixedPath => cache.key_count != keys.len() || cache.fixed_path != acc.path
-            .PerQuery => cache.key_count != keys.len()
-        }
-    } else {
-        false
-    }
-    if stale { near_cache_reset(mut cache) }
-    if !cache.ready {
-        cache.ready = true
-        cache.key_count = keys.len()
-        if cache.scope is .FixedPath { cache.fixed_path = acc.path.clone() }
-    }
-    if near_cache_apply(cache, acc.std_rt, acc.name, mut acc) {
+    if cache.apply(acc.std_rt, acc.name, mut acc) {
         if cache.scope is .PerQuery {
-            near_offer_priv_for_path(cache.priv_by_path, keys, acc.path, mut acc)
+            offer_priv_for_path(cache.priv_by_path, keys, acc.path, mut acc)
         }
         return
     }
@@ -265,72 +244,68 @@ pub fn near_bound_cache_offer(
         path: sub_path,
         std_rt: acc.std_rt,
     }
-    if cache.index.len() == 0
+    if cache.index is .None
         && cache.misses >= NEAR_INDEX_MIN_MISSES
         && keys.len() >= NEAR_INDEX_MIN_KEYS
     {
-        let idx = near_index_build(keys, cache.scope, acc.path, mut cache.priv_by_path, include)
-        cache.priv_scanned = true
-        cache.index.push(move idx)
+        let idx = near_bound_index_build(
+            keys, cache.scope, acc.path, cache.priv_scan, mut cache.priv_by_path, include,
+        )
+        cache.priv_scan = .Done
+        cache.index = .Some(Box.new(move idx))
     }
     cache.misses += 1
-    if cache.index.len() > 0 {
-        near_index_offer(mut cache.index[0], keys, mut sub)
-        if cache.scope is .PerQuery {
-            near_offer_priv_for_path(cache.priv_by_path, keys, acc.path, mut acc)
-        }
-    } else {
-        let record_priv = cache.scope is .PerQuery && !cache.priv_scanned
-        for ki in 0..keys.len() {
-            if !include(ki) { continue }
-            let key = keys[ki]
-            if cache.scope is .PerQuery && blood.ingest.vis_is_private(key) {
-                if record_priv { near_record_priv_key(mut cache.priv_by_path, key, ki.to_u32()) }
-                near_bound_offer(mut acc, key)
-            } else {
-                near_bound_offer(mut sub, key)
+    let idx_slot = std.mem.take(mut cache.index)
+    match move idx_slot {
+        .Some(boxed) => {
+            let b = move boxed
+            let idx = b.take()
+            near_bound_index_offer(mut idx, keys, mut sub)
+            b.set(move idx)
+            cache.index = .Some(move b)
+            if cache.scope is .PerQuery {
+                offer_priv_for_path(cache.priv_by_path, keys, acc.path, mut acc)
             }
         }
-        if record_priv { cache.priv_scanned = true }
+        .None => {
+            let record_priv = cache.scope is .PerQuery && cache.priv_scan is .Pending
+            for ki in 0..keys.len() {
+                if !include(ki) { continue }
+                let key = keys[ki]
+                if cache.scope is .PerQuery && blood.ingest.vis_is_private(key) {
+                    let .Some((start, colon)) = split_private_key(key) else { continue }
+                    if record_priv {
+                        near_record_priv_key(mut cache.priv_by_path, key, start, colon, ki.to_u32())
+                    }
+                    offer_private_key(mut acc, key, start, colon)
+                } else {
+                    near_bound_offer(mut sub, key)
+                }
+            }
+            if record_priv { cache.priv_scan = .Done }
+        }
     }
     let entry = near_bound_finish_cached(move sub)
-    near_merge_cached(entry, mut acc)
-    near_cache_store(mut cache, acc.std_rt, acc.name, move entry)
+    merge_cached(entry, mut acc)
+    cache.store(acc.std_rt, acc.name, move entry)
 }
 
-/// Clear all cached answers and drop any lazily built index while keeping `cache.scope`.
-priv fn near_cache_reset(mut cache: NearBoundCache) {
-    cache.ready = false
-    cache.priv_scanned = false
-    cache.key_count = 0
-    cache.fixed_path = ""
-    cache.misses = 0
-    cache.cache_hide = Map.new()
-    cache.cache_allow = Map.new()
-    cache.priv_by_path = Map.new()
-    cache.index.clear()
-}
-
-/// Record a well-formed `~priv:<path>:<label>` key index under its decoded owner path.
-priv fn near_record_priv_key(mut priv_by_path: Map<str, Vec<u32>>, key: str, ki: u32) {
-    let bytes: [u8] = key
-    let .Some((start, colon)) = blood.ingest.vis_bytes_split(bytes, 0, key.len()) else { return }
-    let encoded = key[start..colon]
-    let owner = if encoded.contains("%") {
-        blood.ingest.vis_unit_path(encoded.clone())
-    } else {
-        encoded.clone()
-    }
-    if priv_by_path.index_of_opt(owner) is .Some(pos) {
-        let vals = priv_by_path.values_view_mut()
-        vals[pos].push(ki)
-    } else {
-        priv_by_path.insert(move owner, [ki])
-    }
+/// Record a `~priv:` key index under its decoded owner path using a single map probe.
+priv fn near_record_priv_key(
+    mut priv_by_path: Map<str, Vec<u32>>,
+    key: str,
+    start: u64,
+    colon: u64,
+    ki: u32,
+) {
+    let owner = blood.ingest.vis_unit_path(key[start..colon].clone())
+    let pos = priv_by_path.ensure(move owner, [])
+    let vals = priv_by_path.values_view_mut()
+    vals[pos].push(ki)
 }
 
 /// Offer all recorded `~priv:` keys owned by `path` into `acc`.
-priv fn near_offer_priv_for_path(
+priv fn offer_priv_for_path(
     priv_by_path: Map<str, Vec<u32>>,
     keys: [str],
     path: str,
@@ -343,7 +318,7 @@ priv fn near_offer_priv_for_path(
 }
 
 /// Merge a cached match entry into `acc` without losing exact-over-near precedence.
-priv fn near_merge_cached(entry: NearCached, mut acc: NearBound) {
+priv fn merge_cached(entry: NearCached, mut acc: NearBound) {
     match entry.kind {
         .Empty => ()
         .Exact => for w in entry.items { acc.found.push(w.clone()) }
@@ -354,7 +329,7 @@ priv fn near_merge_cached(entry: NearCached, mut acc: NearBound) {
 }
 
 /// Look up `(std_rt, name)` in `cache`, merging the hit into `acc` when present.
-priv fn near_cache_apply(
+priv fn NearBoundCache.apply(
     cache: NearBoundCache,
     std_rt: NearStdRt,
     name: str,
@@ -365,7 +340,7 @@ priv fn near_cache_apply(
         .Allow => cache.cache_allow.get_view_str(name)
     }
     if hit is .Some(entry) {
-        near_merge_cached(entry, mut acc)
+        merge_cached(entry, mut acc)
         true
     } else {
         false
@@ -373,7 +348,7 @@ priv fn near_cache_apply(
 }
 
 /// Store a finished `NearCached` entry under `(std_rt, name)`.
-priv fn near_cache_store(
+priv fn NearBoundCache.store(
     mut cache: NearBoundCache,
     std_rt: NearStdRt,
     name: str,
@@ -387,12 +362,12 @@ priv fn near_cache_store(
 
 /// Sort, deduplicate, and truncate `acc` to at most `NEAR_MAX_SHOWN` entries of its winning tier.
 priv fn near_bound_finish_cached(move acc: NearBound) -> NearCached {
-    let (kind, ranked) = if acc.found.len() > 0 {
-        (NearMatchKind.Exact, move acc.found)
+    let (kind, ranked): (NearMatchKind, Vec<str>) = if acc.found.len() > 0 {
+        (.Exact, move acc.found)
     } else if acc.near.len() > 0 {
-        (NearMatchKind.Near, move acc.near)
+        (.Near, move acc.near)
     } else {
-        return NearCached { kind: NearMatchKind.Empty, items: [] }
+        return NearCached { kind: .Empty, items: [] }
     }
     ranked.sort()
     ranked.dedup()
@@ -400,24 +375,23 @@ priv fn near_bound_finish_cached(move acc: NearBound) -> NearCached {
     NearCached { kind, items: move ranked }
 }
 
-/// Whether a display spelling lies in `std.rt` or `std.rt.*`.
-@inline
-priv fn near_is_std_rt(display: str) -> bool {
-    display.len() >= 6
-        && display.byte(0) == 's'
-        && is_ns_or_child(display, "std")
-        && is_ns_or_child(display[4..display.len()], "rt")
-}
-
-/// Whether `label` displays in `std.rt` or `std.rt.*`, avoiding allocation on non-`std` labels.
+/// Whether `label` displays in `std.rt` or `std.rt.*`, without allocating.
 priv fn near_label_is_std_rt(label: str) -> bool {
     if !label.starts_with("std") && !label.starts_with("\nstd") { return false }
-    near_is_std_rt(near_display_name_of_label(label))
+    match (try std.text.find(label, "\n")).ok() {
+        .Some(nl) => {
+            let ns = label[0..nl]
+            let short = label[nl + 1..label.len()]
+            if ns == "" { is_std_rt_path(short, "") } else { is_std_rt_path(ns, short) }
+        }
+        .None => is_std_rt_path(label, "")
+    }
 }
 
-/// The spelling a suggestion shows for `label`: an `unqual_key`'s `"$ns\n$short"` as
+/// The spelling a suggestion shows for `key[from..]`: an `unqual_key`'s `"$ns\n$short"` as
 /// `"$ns.$short"` (or the short name alone at the top level), replacing only the first newline.
-priv fn near_display_name_of_label(label: str) -> str {
+priv fn near_display_name_from_slice(key: str, from: u64) -> str {
+    let label = key[from..key.len()]
     match (try std.text.find(label, "\n")).ok() {
         .Some(nl) => {
             let ns = label[0..nl]
@@ -428,17 +402,21 @@ priv fn near_display_name_of_label(label: str) -> str {
     }
 }
 
+/// The spelling a suggestion shows for `label`, formatted like `near_display_name_from_slice`.
+priv fn near_display_name_from_label(label: str) -> str {
+    near_display_name_from_slice(label, 0)
+}
+
 /// The spelling a suggestion shows for `key`: a private key's display label, and an
 /// `unqual_key`'s `"$ns\n$short"` as `"$ns.$short"` (or the short name alone at the top level),
 /// so no newline and no encoded key reaches a `did you mean` line.
 priv fn near_display_name(key: str) -> str {
-    near_display_name_of_label(blood.ingest.vis_label(key))
+    near_display_name_from_label(blood.ingest.vis_label(key))
 }
 
 /// Byte offset after the last `.` in `full`, or `0` when undotted.
 priv fn near_last_dot_start(full: str) -> u64 {
-    let n = full.len()
-    let i = n
+    let i = full.len()
     while i > 0 {
         i -= 1
         if full.byte(i) == '.' { return i + 1 }
@@ -446,7 +424,7 @@ priv fn near_last_dot_start(full: str) -> u64 {
     0
 }
 
-/// Byte offset in `label` where the leaf of `near_display_name_of_label(label)` begins.
+/// Byte offset in `label` where the leaf of `near_display_name_from_label(label)` begins.
 /// Matches `near_last_dot_start` after replacing only the first `\n` with `.` (or dropping a
 /// leading `\n`). ASCII `.` and `\n` never appear inside multi-byte UTF-8 sequences, so the
 /// returned offset is always a valid UTF-8 boundary.
@@ -473,17 +451,26 @@ priv fn near_label_leaf_start(label: str) -> u64 {
     if last_dot < n && last_dot > first_nl { last_dot + 1 } else { first_nl + 1 }
 }
 
+/// Split a `~priv:<encoded>:<label>` key into `(owner_from, colon)`, or `.None` if malformed.
+@inline
+priv fn split_private_key(key: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = key
+    blood.ingest.vis_bytes_split(bytes, 0, key.len())
+}
+
+/// Whether an already-split `~priv:` key's encoded owner path matches `path` without cloning
+/// when no percent escape is present.
+priv fn near_encoded_path_matches(path: str, encoded: str) -> bool {
+    if !encoded.contains("%") { return encoded == path }
+    blood.ingest.vis_unit_path(encoded.clone()) == path
+}
+
 /// Whether `key` may be suggested while resolving a file at `path`: a private key only in its
 /// own file, without cloning `key` when the encoded path contains no percent escape.
 priv fn near_in_scope_path(path: str, key: str) -> bool {
     if !blood.ingest.vis_is_private(key) { return true }
-    let bytes: [u8] = key
-    let .Some((start, colon)) = blood.ingest.vis_bytes_split(bytes, 0, key.len()) else {
-        return false
-    }
-    let encoded = key[start..colon]
-    if !encoded.contains("%") { return encoded == path }
-    blood.ingest.vis_unit_path(encoded.clone()) == path
+    let .Some((start, colon)) = split_private_key(key) else { return false }
+    near_encoded_path_matches(path, key[start..colon])
 }
 
 /// Whether `a` and `b` differ by one typo: insert, delete, substitute, or swap two neighbours.
@@ -493,8 +480,8 @@ priv fn within_one_edit(a: str, b: str) -> bool {
     let blen = b.len()
     if alen == blen {
         let first: Option<u64> = for i in 0..alen {
-            if a.byte(i) != b.byte(i) { break Option<u64>.Some(i) }
-        } else { Option<u64>.None }
+            if a.byte(i) != b.byte(i) { break .Some(i) }
+        } else { .None }
         let .Some(f) = first else { return false }
         if tail_eq(a, f + 1, b, f + 1) { return true }
         f + 1 < alen
@@ -503,8 +490,8 @@ priv fn within_one_edit(a: str, b: str) -> bool {
             && tail_eq(a, f + 2, b, f + 2)
     } else if alen == blen + 1 {
         let first: Option<u64> = for i in 0..blen {
-            if a.byte(i) != b.byte(i) { break Option<u64>.Some(i) }
-        } else { Option<u64>.None }
+            if a.byte(i) != b.byte(i) { break .Some(i) }
+        } else { .None }
         match first {
             .None => true
             .Some(f) => tail_eq(a, f + 1, b, f)

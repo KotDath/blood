@@ -182,10 +182,21 @@ fn std_rt_refused(c: Ctx, first: str, second: str) -> bool {
 
 @inline
 priv fn std_rt_refused_realm(ns: str, bind_ns: str, path: str, trust: Option<blood.PackageTrust>, first: str, second: str) -> bool {
+    is_std_rt_path(first, second) && !in_std_realm_trusted(ns, bind_ns, path, trust)
+}
+
+/// Whether `first` (or `first.second` when `first == "std"`) names `std.rt` or `std.rt.*`.
+@inline
+priv fn is_std_rt_path(first: str, second: str) -> bool {
     let root = "std"
-    if first.len() < root.len() || first.byte(0) != 's' || !is_ns_or_child(first, root) { return false }
-    let is_rt = if first.len() == root.len() { is_ns_or_child(second, "rt") } else { is_ns_or_child(first[root.len() + 1..first.len()], "rt") }
-    is_rt && !in_std_realm_trusted(ns, bind_ns, path, trust)
+    if first.len() < root.len() || first.byte(0) != 's' || !is_ns_or_child(first, root) {
+        return false
+    }
+    if first.len() == root.len() {
+        is_ns_or_child(second, "rt")
+    } else {
+        is_ns_or_child(first[root.len() + 1..first.len()], "rt")
+    }
 }
 
 @inline
@@ -491,14 +502,14 @@ priv fn fail_unbound(c: Ctx, name: str, at: blood.TextSpan, hint: LookupHint) ->
 }
 
 /// Like `fail_unbound`, reusing `c.near_cache` across items in the same resolver `Session`.
-@inline
+@cold
 priv fn fail_unbound_mut(
     mut c: Ctx,
     name: str,
     at: blood.TextSpan,
     hint: LookupHint,
 ) -> blood.Rejected {
-    if hint is LookupHint.Suggest {
+    if hint is .Suggest {
         unbound_near(at, name, near_bound_mut(mut c, name))
     } else {
         unbound(at, name)
@@ -513,7 +524,7 @@ priv fn fail_dotted_tail_mut(
     tail: DottedTail,
 ) -> Meaning fails { blood.Rejected, blood.Unsupported } {
     match tail {
-        .Pattern => fail gap(at, blood.Feature.Construct { what: blood.Construct.Malformed })
+        .Pattern => fail gap(at, .Construct { what: .Malformed })
         .Type => fail unbound_near(at, path, near_bound_mut(mut c, path))
     }
 }
@@ -544,11 +555,7 @@ priv fn lookup_one_hit(
     site: LookupSite,
 ) -> Option<Meaning> fails { blood.Rejected } {
     if level_of(c, scope, seg) is .Some(k) {
-        return .Some(if k < c.params {
-            Meaning.Param { index: k }
-        } else {
-            Meaning.Local { level: k }
-        })
+        return .Some(if k < c.params { .Param { index: k } } else { .Local { level: k } })
     }
     let cache = HeadCache {}
     if probe_head_one(c, mut qbuf, site, 1, seg, mut cache, at)? is .Some(hit) {
@@ -649,7 +656,7 @@ pub fn lookup_two_mut(
         blood.Rejected { diags } => { c.qbuf = move qbuf; fail blood.Rejected { diags } }
     }
     c.qbuf = move qbuf
-    if res is .None && hint is LookupHint.Suggest {
+    if res is .None && hint is .Suggest {
         let missed = "$seg0.$seg1"
         fail unbound_near(at, missed, near_bound_mut(mut c, missed))
     }
@@ -673,7 +680,7 @@ priv fn lookup_dotted_hit(
     let plen = path.len()
     let first_dot: u64 = for i in 0..plen { if path.byte(i) == '.' { break i } } else { plen }
     if first_dot == plen {
-        return match lookup_one_hit(c, mut qbuf, Scope {}, path, at, LookupSite.Item)? {
+        return match lookup_one_hit(c, mut qbuf, Scope {}, path, at, .Item)? {
             .Some(meaning) => .Found { meaning }
             .None => .Unbound
         }
@@ -689,32 +696,30 @@ priv fn lookup_dotted_hit(
             return .Unbound
         }
         return match hit {
-            TwoHit.Def { target } => .Found { meaning: Meaning.Def { target } }
-            TwoHit.SelfRef => .Found { meaning: Meaning.SelfRef }
-            TwoHit.Member { owner, self_owner } => .Found {
-                meaning: Meaning.Member { owner, self_owner, name: tail_seg.clone() },
+            .Def { target } => .Found { meaning: .Def { target } }
+            .SelfRef => .Found { meaning: .SelfRef }
+            .Member { owner, self_owner } => .Found {
+                meaning: .Member { owner, self_owner, name: tail_seg.clone() },
             }
-            TwoHit.Field { .. } => .FieldTail
+            .Field => .FieldTail
         }
     }
     let cache = HeadCache {}
     let seg0 = path[0..first_dot]
     if probe_head_pair(
-        c, mut qbuf, LookupSite.Item, seg0, path[first_dot + 1..plen], mut cache, at,
+        c, mut qbuf, .Item, seg0, path[first_dot + 1..plen], mut cache, at,
     )? is .Some(hit) {
         return .Found { meaning: head_hit_meaning(hit) }
     }
     let last_seg = path[last_dot + 1..plen]
     if last_dot + 1 < plen && nominal_spelling(path[prev_dot + 1..last_dot], last_seg) {
         if probe_head_pair(
-            c, mut qbuf, LookupSite.Item, seg0, path[first_dot + 1..last_dot], mut cache, at,
+            c, mut qbuf, .Item, seg0, path[first_dot + 1..last_dot], mut cache, at,
         )? is .Some(hit) {
             return .Found { meaning: head_hit_member(hit, last_seg.clone()) }
         }
     }
-    let .Some(r) = lookup_segs_hit(
-        c, mut qbuf, Scope {}, path.split("."), at, LookupSite.Item,
-    )? else {
+    let .Some(r) = lookup_segs_hit(c, mut qbuf, Scope {}, path.split("."), at, .Item)? else {
         return .Unbound
     }
     if r.rest.len() != 0 { return .FieldTail }
@@ -723,11 +728,7 @@ priv fn lookup_dotted_hit(
 
 /// Fast dotted-string lookup (for type, bound, and pattern paths) using stack SSO / reusable `c.qbuf`.
 /// When `pat_mode` is true, a non-empty `.rest` rejects with `Unsupported(Malformed)` (matching `pat_nominal`).
-pub fn lookup_dotted_mut(
-    mut c: Ctx,
-    path: str,
-    at: blood.TextSpan,
-) -> Meaning fails { blood.Rejected, blood.Unsupported } {
+pub fn lookup_dotted_mut(mut c: Ctx, path: str, at: blood.TextSpan) -> Meaning fails { blood.Rejected, blood.Unsupported } {
     lookup_dotted_mode(mut c, path, at, false)?
 }
 
@@ -795,7 +796,7 @@ priv fn lookup_segs_hit(
         for cut in 0..n - 1 {
             let end = n - cut
             if probe_segs(c, mut qbuf, true, cn, segments, end, true, at)? is .Some(value) {
-                return .Some(finish_resolved(HeadHit.Def { target: value }, segments, end))
+                return .Some(finish_resolved(.Def { target: value }, segments, end))
             }
         }
     }
@@ -832,10 +833,6 @@ pub fn lookup_at(
     fail fail_unbound(c, std.text.join(segments, "."), at, hint)
 }
 
-/// The bound keys a refused name most plausibly meant: every key sharing its leaf, else every
-/// key whose leaf is one typo away, at most three, sorted (`blood.demo.Unsupported` names
-/// `blood.Unsupported`, and `Unsuported` still does). "" when nothing is near, so a plain
-/// misspelling refuses with the name alone.
 /// Whether `prefix` names an existing namespace in scope (either absolute, relative to `c.ns`
 /// excluding `std` and `std.*` which are always absolute, or `c.ns` / `c.self_key.full` itself).
 /// Called only on cold unbound-member error paths.

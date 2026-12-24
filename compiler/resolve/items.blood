@@ -1152,7 +1152,7 @@ pub fn item_bound(mut c: Ctx, i: blood.SurfaceTyId) -> blood.TypeBound fails { b
         _ => fail gap(span, blood.Feature.Generics)
     }
     let m = lookup_dotted_mut(mut c, name, span)?
-    if m is Meaning.Member {
+    if m is .Member { .. } {
         fail unbound_near(span, name, near_bound_mut(mut c, name))
     }
     let target = meaning_ref(mut c, m, span)?
@@ -1336,16 +1336,11 @@ priv fn item_relaxed_discard(
     owner: GenericOwner,
 ) fails { blood.Rejected, blood.Unsupported } {
     let idx = blood.Ordinal.index(i)
-    if idx >= c.s.types.len() {
-        let z = blood.TextSpan { lo: 0, hi: 0 }
-        fail gap(z, blood.Feature.Construct { what: blood.Construct.Malformed })
-    }
+    if idx >= c.s.types.len() { fail gap(blood.TextSpan { lo: 0, hi: 0 }, blood.Feature.Construct { what: blood.Construct.Malformed }) }
     let st = c.s.types[idx]
-    let blood.SurfaceTypeKind.Path { name, args } = st.kind else {
-        fail gap(st.span, blood.Feature.Generics)
-    }
+    let blood.SurfaceTypeKind.Path { name, args } = st.kind else { fail gap(st.span, blood.Feature.Generics) }
     let r = lookup_at_mut(
-        mut c, Scope {}, std.text.split(name, "."), st.span, LookupSite.Item, LookupHint.Suggest,
+        mut c, Scope {}, std.text.split(name, "."), st.span, .Item, .Suggest,
     )?
     if r.rest.len() != 0 {
         fail unbound_near(st.span, name, near_bound_mut(mut c, name))
