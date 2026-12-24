@@ -408,6 +408,16 @@ pub fn ShrinkCursor.record_reject(mut c: ShrinkCursor) {
     ShrinkCursor.reject(mut c)
 }
 
+/// Refunds an offered candidate that the driver declined to start because an external budget was
+/// already spent, without calling `reject` or counting the unexecuted offer in `stats().steps`.
+priv fn ShrinkCursor.cancel_pending(mut c: ShrinkCursor) {
+    if std.mem.replace<Option<PendingOffer>>(mut c.pending, .None) is .None { return }
+    if c.steps > 0 { c.steps = c.steps - 1 }
+    c.left = c.left + 1
+    c.phase = .Done
+    ShrinkCursor.trim_tail(mut c)
+}
+
 /// Adopts the tape a driver actually replayed when it still failed, refreshing the cursor's marked
 /// spans from that run. This is the one path the seed capture and all drivers use, so
 /// `next_candidate`'s contract holds even though the opening seed replay is an equal tape. Rejects
@@ -435,7 +445,7 @@ priv fn ShrinkCursor.adopt(mut c: ShrinkCursor, move t: std.Tape) -> bool {
         ShrinkCursor.reject(mut c)
         return false
     }
-    if t.at == 0u64 && t.spans.is_empty() && t.draws.len() == offer.draws_len {
+    if t.at == 0 && t.spans.is_empty() && t.draws.len() == offer.draws_len {
         t.spans = move offer.spans
     }
     if !(c.plan is ShrinkPlan.Frames) && t.at > 0u64 && t.at < t.draws.len() {
@@ -483,10 +493,10 @@ priv fn ShrinkCursor.offer(mut c: ShrinkCursor, move draws: Vec<u64>, move spans
         ShrinkCursor.trim_tail(mut c)
         return .None
     }
-    let draws_len: u64 = draws.len()
+    let draws_len = draws.len()
     let t: std.Tape = strict_replay_bounded(draws, c.best.draws.len())
     c.pending = .Some(PendingOffer { draws_len, spans })
-    Option.Some(t)
+    return .Some(t)
 }
 
 /// Moves the pass cursor past a refused candidate, following that pass's own rule.
@@ -768,6 +778,9 @@ priv struct ShrinkHit {
 priv enum JudgeStep {
     Skip,
     Hit(ShrinkHit),
+    /// External budget was already spent before starting the offered replay; refund the offer.
+    StopBeforeReplay,
+    /// External budget ran out during the replay; keep the started replay charged.
     Stop,
     TapeError,
 }
@@ -829,12 +842,17 @@ priv fn shrink_fixpoint(
         let draw_limit: u64 = c.best.draws.len()
         let max_planned: u64 = if at_seed || at_reframe { 0u64 } else { seed_max_planned }
         loop (fixes: u64 = 0, extended: bool = false) {
-            let got: JudgeStep = JudgeStep.Skip
+            let got: JudgeStep = .Skip
             replay(draws, draw_limit, max_planned, mut got)
             let run: ShrinkHit = match move got {
-                JudgeStep.Hit(r) => r,
-                JudgeStep.Skip => {
+                .Hit(r) => r,
+                .Skip => {
                     ShrinkCursor.record_reject(mut c)
+                    break
+                },
+                .StopBeforeReplay => {
+                    budget_stopped = true
+                    ShrinkCursor.cancel_pending(mut c)
                     break
                 },
                 .Stop => {
@@ -843,7 +861,7 @@ priv fn shrink_fixpoint(
                     ShrinkCursor.trim_tail(mut c)
                     break
                 },
-                JudgeStep.TapeError => {
+                .TapeError => {
                     tape_error = true
                     ShrinkCursor.record_reject(mut c)
                     break
@@ -949,7 +967,7 @@ priv fn begin_judge_trial(draws: Vec<u64>, max_steps: u64, max_draws: u64, max_p
     if max_planned > 0u64 && tr.planned > max_planned {
         return .None
     }
-    Option.Some(tr)
+    return .Some(tr)
 }
 
 priv fn finish_judge_trial(mut tr: Trial, suite: str, max_draws: u64, move chk: Check) -> JudgeStep {

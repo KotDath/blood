@@ -700,55 +700,55 @@ test "simulate_with returns Unknown(.NoTrials) before checking predeclared Reach
 }
 
 test "simulate_with returns Unknown(.AllRejected) before checking predeclared Reachable" {
-    let rt_chk: verify.ReachTracker = verify.ReachTracker.new()
+    let rt_chk = verify.ReachTracker.new()
     rt_chk.expect(.Reachable, "never_run_branch")
     rt_chk.expect(.Always, "never_checked_always")
     rt_chk.expect(.Sometimes, "never_checked_sometimes")
-    let chk_proof: verify.Proof<verify.StepFrame> = verify.simulate_with(
+    let chk_proof = verify.simulate_with(
         "all_reject_check",
-        verify.CampaignOptions { seed: 7u64, trials: 5u64, shrink_replays: 0u64 },
+        verify.CampaignOptions { seed: 7, trials: 5, shrink_replays: 0 },
         mut rt_chk,
-        { mut _t, mut _rt => verify.Check.Reject },
+        { mut _t, mut _rt => .Reject },
     )
-    assert chk_proof is verify.Proof.Unknown { reason: verify.UnknownReason.AllRejected, .. }
-    assert verify.breaks("all_reject_check_mutant", chk_proof, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Unknown, .. }
+    assert chk_proof is .Unknown { reason: .AllRejected, .. }
+    assert verify.breaks("all_reject_check_mutant", chk_proof, .{}) is .Survived { kind: .Unknown, .. }
 
-    let rt_tape: verify.ReachTracker = verify.ReachTracker.new()
+    let rt_tape = verify.ReachTracker.new()
     rt_tape.expect(.Reachable, "never_run_branch")
-    let tape_proof: verify.Proof<verify.StepFrame> = verify.simulate_with(
+    let tape_proof = verify.simulate_with(
         "all_reject_tape",
-        verify.CampaignOptions { seed: 7u64, trials: 5u64, shrink_replays: 0u64 },
+        verify.CampaignOptions { seed: 7, trials: 5, shrink_replays: 0 },
         mut rt_tape,
         { mut t, mut _rt =>
             t.reject()
-            verify.Check.Pass
+            return .Pass
         },
     )
-    assert tape_proof is verify.Proof.Unknown { reason: verify.UnknownReason.AllRejected, .. }
-    assert verify.breaks("all_reject_tape_mutant", tape_proof, .{}) is verify.BreakVerdict.Survived { kind: verify.SurvivedKind.Unknown, .. }
+    assert tape_proof is .Unknown { reason: .AllRejected, .. }
+    assert verify.breaks("all_reject_tape_mutant", tape_proof, .{}) is .Survived { kind: .Unknown, .. }
 
     let one_seed: Option<u64> = .None
-    for s: u64 in 0u64..64u64 {
-        let probe: verify.Proof<verify.StepFrame> = verify.simulate(
+    for s in 0u64..64 {
+        let probe = verify.simulate(
             "one_accept_probe",
-            verify.CampaignOptions { seed: s, trials: 4u64, shrink_replays: 0u64 },
-            { mut t, mut _rt => if t.pick(4u64) == 0u64 { verify.Check.Pass } else { verify.Check.Reject } },
+            verify.CampaignOptions { seed: s, trials: 4, shrink_replays: 0 },
+            { mut t, mut _rt => if t.pick(4) == 0 { .Pass } else { .Reject } },
         )
-        if probe is verify.Proof.Sampled { accepted: 1u64, rejected: 3u64, .. } {
+        if probe is .Sampled { accepted: 1, rejected: 3, .. } {
             one_seed = .Some(s)
             break
         }
     }
     let .Some(seed) = one_seed else { assert false; return }
-    let rt_one: verify.ReachTracker = verify.ReachTracker.new()
+    let rt_one = verify.ReachTracker.new()
     rt_one.expect(.Reachable, "unmet_after_one_accept")
-    let one_proof: verify.Proof<verify.StepFrame> = verify.simulate_with(
+    let one_proof = verify.simulate_with(
         "one_accept_unmet",
-        verify.CampaignOptions { seed, trials: 4u64, shrink_replays: 0u64 },
+        verify.CampaignOptions { seed, trials: 4, shrink_replays: 0 },
         mut rt_one,
-        { mut t, mut _rt => if t.pick(4u64) == 0u64 { verify.Check.Pass } else { verify.Check.Reject } },
+        { mut t, mut _rt => if t.pick(4) == 0 { .Pass } else { .Reject } },
     )
-    assert one_proof is verify.Proof.Violated { .. }
+    assert one_proof is .Violated
 }
 
 test "ReachTracker.expect covers all five ReachKind variants with ReachBreach semantics" {

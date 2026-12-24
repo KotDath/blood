@@ -333,7 +333,7 @@ pub fn simulate_with(
         }
         reach.merge(trial_rt)
     }
-    if ran == 0u64 {
+    if ran == 0 {
         return .Unknown { reason: .AllRejected, detail: "${suite}: all ${options.trials} trials were rejected (0 accepted), so nothing was sampled" }
     }
     let reach_fails: Vec<ReachFailure> = reach.check_all()

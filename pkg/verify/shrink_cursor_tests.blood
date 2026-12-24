@@ -712,36 +712,36 @@ priv struct UnsortedSpanJudge {}
 
 impl verify.Judge for UnsortedSpanJudge {
     fn run(_j: Self, mut tr: verify.Trial) -> verify.Check {
-        let _a: u64 = tr.pick(16u64)
-        let _b: u64 = tr.pick(16u64)
+        let _a = tr.pick(16)
+        let _b = tr.pick(16)
         // Record a later-ending span (1..5) before a shorter-ending span (1..3) while `at` is 3.
-        tr.record_span(1u64, 5u64, "outer")
-        tr.record_span(1u64, 3u64, "inner")
-        verify.Check.fail("unsorted", verify.FailureKind.Custom("boom"), "boom")
+        tr.record_span(1, 5, "outer")
+        tr.record_span(1, 3, "inner")
+        verify.Check.fail("unsorted", .Custom("boom"), "boom")
     }
 }
 
 test "ShrinkCursor hands out empty spans and never compounds or resurrects spans on replay" {
-    let init: std.Tape = std.Tape.replaying_strict([4u64, 0u64, 1u64, 0u64, 1u64])
+    let init = std.Tape.replaying_strict([4, 0, 1, 0, 1])
     init.spans = [
-        std.tape.Span { len_slot: 0u64, start: 1u64, end: 2u64 },
-        std.tape.Span { len_slot: 0u64, start: 2u64, end: 3u64 },
-        std.tape.Span { len_slot: 0u64, start: 3u64, end: 4u64 },
-        std.tape.Span { len_slot: 0u64, start: 4u64, end: 5u64 },
+        std.tape.Span { len_slot: 0, start: 1, end: 2 },
+        std.tape.Span { len_slot: 0, start: 2, end: 3 },
+        std.tape.Span { len_slot: 0, start: 3, end: 4 },
+        std.tape.Span { len_slot: 0, start: 4, end: 5 },
     ]
-    let c: verify.ShrinkCursor = verify.ShrinkCursor.new(init, 128u64)
+    let c = verify.ShrinkCursor.new(init, 128)
     loop {
         let .Some(cand) = verify.ShrinkCursor.next_candidate(mut c) else { break }
         assert cand.spans.is_empty()
-        let n: u64 = cand.pick(5u64)
-        let ones: u64 = 0u64
-        for _i: u64 in 0u64..n {
-            let start: u64 = cand.at
-            let v: u64 = cand.pick(2u64)
-            cand.mark(0u64, start)
-            if v == 1u64 { ones = ones + 1u64 }
+        let n = cand.pick(5)
+        let ones: u64 = 0
+        for _i in 0..n {
+            let start = cand.at
+            let v = cand.pick(2)
+            cand.mark(0, start)
+            if v == 1 { ones = ones + 1 }
         }
-        if !cand.rejected && !cand.draw_limit_triggered && cand.bad is .None && ones >= 2u64 {
+        if !cand.rejected && !cand.draw_limit_triggered && cand.bad is .None && ones >= 2 {
             assert cand.spans.len() == n
             if verify.ShrinkCursor.record_tape(mut c, move cand) {
                 assert verify.ShrinkCursor.best(c).spans.len() == n
@@ -750,29 +750,29 @@ test "ShrinkCursor hands out empty spans and never compounds or resurrects spans
             verify.ShrinkCursor.record_reject(mut c)
         }
     }
-    assert std.Eq.eq(verify.ShrinkCursor.best(c).draws.clone(), [2u64, 1u64, 1u64])
-    assert verify.ShrinkCursor.best(c).spans.len() == 2u64
+    assert std.Eq.eq(verify.ShrinkCursor.best(c).draws.clone(), [2, 1, 1])
+    assert verify.ShrinkCursor.best(c).spans.len() == 2
 
     // Executed replay (at > 0) that marks zero spans clears previous spans instead of restoring the offer.
-    let init2: std.Tape = std.Tape.replaying_strict([2u64, 5u64, 7u64])
+    let init2 = std.Tape.replaying_strict([2, 5, 7])
     init2.spans = [
-        std.tape.Span { len_slot: 0u64, start: 1u64, end: 2u64 },
-        std.tape.Span { len_slot: 0u64, start: 2u64, end: 3u64 },
+        std.tape.Span { len_slot: 0, start: 1, end: 2 },
+        std.tape.Span { len_slot: 0, start: 2, end: 3 },
     ]
-    let c2: verify.ShrinkCursor = verify.ShrinkCursor.new(init2, 16u64)
+    let c2 = verify.ShrinkCursor.new(init2, 16)
     let .Some(seed) = verify.ShrinkCursor.next_candidate(mut c2) else { assert false; return }
     assert seed.spans.is_empty()
-    let _ = seed.pick(10u64)
-    let _ = seed.pick(10u64)
-    let _ = seed.pick(10u64)
-    assert seed.at == 3u64 && seed.spans.is_empty()
+    let _ = seed.pick(10)
+    let _ = seed.pick(10)
+    let _ = seed.pick(10)
+    assert seed.at == 3 && seed.spans.is_empty()
     assert verify.ShrinkCursor.record_tape(mut c2, move seed)
     assert verify.ShrinkCursor.best(c2).spans.is_empty()
 }
 
 test "verify.shrink keeps draws through the maximum end of unsorted framed spans" {
-    let id: verify.FailureId = verify.FailureId.in_suite("unsorted_suite", "unsorted", verify.FailureKind.Custom("boom"))
+    let id = verify.FailureId.in_suite("unsorted_suite", "unsorted", .Custom("boom"))
     // Budget 1 executes only the opening seed replay, then trims the unread tail on exhaustion.
-    let shrunk: verify.Shrunk = verify.shrink<UnsortedSpanJudge>(UnsortedSpanJudge {}, id, 4u64, 1u64, [2u64, 1u64, 2u64, 3u64, 4u64, 9u64])
-    assert std.Eq.eq(shrunk.draws, [2u64, 1u64, 2u64, 3u64, 4u64])
+    let shrunk = verify.shrink<UnsortedSpanJudge>(UnsortedSpanJudge {}, id, 4, 1, [2, 1, 2, 3, 4, 9])
+    assert std.Eq.eq(shrunk.draws, [2, 1, 2, 3, 4])
 }

@@ -100,9 +100,10 @@ priv fn resolve_trial_seed(seed: u64, suite: str) -> u64 {
     if h == 0u64 { 1u64 } else { h }
 }
 
-/// Derives an independent per-attempt `std.Tape` seed from a campaign `seed` and 0-based `attempt`.
-/// Mixing `seed` first avoids overlap across consecutive and `SPLITMIX_GAMMA`-spaced campaign seeds;
-/// for a fixed `seed`, `splitmix_word` is a bijection across `attempt`.
+/// Derives a per-attempt `std.Tape` seed from a campaign `seed` and 0-based `attempt`. Mixing
+/// `seed` first removes systematic overlap across consecutive and `SPLITMIX_GAMMA`-spaced campaign
+/// seeds (each fixed-seed stream is a permutation of `u64`, so cross-seed collisions remain
+/// possible in general, only negligible over small ranges).
 priv fn derive_trial_seed(seed: u64, attempt: u64) -> u64 {
     std.rand.splitmix_word(std.rand.splitmix_mix(seed), attempt)
 }
