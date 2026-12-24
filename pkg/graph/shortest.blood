@@ -63,7 +63,7 @@ impl<W> WeightedAdj<W> for LinkedWeightedAdj<W> {
     fn first_edge(g: LinkedWeightedAdj<W>, u: u64) -> u32 { g.adj.first_edge(u) }
 
     @inline(always)
-    fn edge_end(_g: LinkedWeightedAdj<W>, _u: u64) -> u32 { NONE_IDX }
+    fn edge_end(g: LinkedWeightedAdj<W>, u: u64) -> u32 { g.adj.edge_end(u) }
 
     @inline(always)
     fn next_edge(g: LinkedWeightedAdj<W>, e: u32) -> u32 { g.adj.next_edge(e) }
@@ -102,12 +102,10 @@ impl<W> WeightedAdj<W> for CsrWeightedAdj<W> {
     fn first_edge(g: CsrWeightedAdj<W>, u: u64) -> u32 { g.adj.first_edge(u) }
 
     @inline(always)
-    @overflow(wrap)
-    fn edge_end(g: CsrWeightedAdj<W>, u: u64) -> u32 { g.adj.offsets[u + 1] }
+    fn edge_end(g: CsrWeightedAdj<W>, u: u64) -> u32 { g.adj.edge_end(u) }
 
     @inline(always)
-    @overflow(wrap)
-    fn next_edge(_g: CsrWeightedAdj<W>, e: u32) -> u32 { e + 1 }
+    fn next_edge(g: CsrWeightedAdj<W>, e: u32) -> u32 { g.adj.next_edge(e) }
 
     @inline(always)
     fn edge_target(g: CsrWeightedAdj<W>, e: u32) -> u32 { g.adj.edge_target(e) }
@@ -328,11 +326,6 @@ impl PredecessorSink for NoPredecessors {
     fn record(mut _sink: NoPredecessors, _node: u64, _pred: u32) {}
 }
 
-@derive(Copy)
-priv struct PredecessorTable {
-    priv entries: [u32],
-}
-
 impl PredecessorSink for PredecessorTable {
     @inline(always)
     fn record(mut sink: PredecessorTable, node: u64, pred: u32) {
@@ -543,7 +536,8 @@ priv fn dijkstra_u64_by<E>(
                 continue
             }
             let e = g.first_edge(u)
-            while e != NONE_IDX {
+            let end = g.edge_end(u)
+            while e != end {
                 let v_raw = g.edge_target(e)
                 let next = g.next_edge(e)
                 let w = weight_of(g.edge_weight(e))
@@ -813,9 +807,10 @@ priv fn dijkstra_to_f64<G: WeightedAdj<f64>>(
 
 /// Open-addressed linear-probing table mapping `node: u32 -> (dist: u64, pred: u32)`.
 ///
-/// Invariant: `slots.len()` is a nonzero power of two, `NONE_IDX` marks empty slots, and load
-/// stays strictly below 75% (growing before insert when `len * 4 >= capacity * 3`), so every
-/// probe sequence terminates at an empty slot.
+/// Invariant: `slots.len()` is a power of two `>= 4` (`initial_capacity` returns at least 256),
+/// `NONE_IDX` marks empty slots, and load stays at most 75% (growing before insert when
+/// `len * 4 >= capacity * 3`, so a 1,024-slot map holds up to 768 entries before the next insert
+/// grows). At least one `NONE_IDX` slot always remains, so every probe sequence terminates.
 priv struct SparseDistMap {
     priv slots: Vec<SparseDistMap.Slot>,
     priv len: u64,
@@ -841,7 +836,7 @@ priv fn SparseDistMap.Slot.new(key: u32, pred: u32, dist: u64) -> SparseDistMap.
 
 @inline(always)
 @overflow(wrap)
-priv fn hash_node_u32(key: u32, mask: u64) -> u64 {
+priv fn SparseDistMap.hash(key: u32, mask: u64) -> u64 {
     ((key.to_u64() * FIBONACCI_HASH_MULTIPLIER) >> 32) & mask
 }
 
@@ -853,7 +848,7 @@ priv fn SparseDistMap.probe(slots: [SparseDistMap.Slot], key: u32) -> Option<u64
         return .None
     }
     let mask = capacity - 1
-    let i = hash_node_u32(key, mask)
+    let i = SparseDistMap.hash(key, mask)
     while i < capacity {
         let slot_key = slots[i].key
         if slot_key == key {
@@ -867,13 +862,13 @@ priv fn SparseDistMap.probe(slots: [SparseDistMap.Slot], key: u32) -> Option<u64
     .None
 }
 
-/// Returns the first empty slot along `key`'s probe chain. Requires `slots.len()` to be a nonzero
-/// power of two with at least one `NONE_IDX` slot (guaranteed by the `< 75%` load invariant).
+/// Returns the first empty slot along `key`'s probe chain. Requires `slots.len()` to be a power
+/// of two `>= 4` with at least one `NONE_IDX` slot (guaranteed by the `<= 75%` load invariant).
 @inline(always)
 @overflow(wrap)
 priv fn SparseDistMap.probe_empty(slots: [SparseDistMap.Slot], key: u32) -> u64 {
     let mask = slots.len() - 1
-    let i = hash_node_u32(key, mask)
+    let i = SparseDistMap.hash(key, mask)
     while i < slots.len() && slots[i].key != NONE_IDX {
         i = (i + 1) & mask
     }
@@ -1050,14 +1045,15 @@ priv fn MeetingPoint.new() -> MeetingPoint {
 
 @inline(always)
 @overflow(wrap)
-priv fn MeetingPoint.should_stop(mut m: MeetingPoint, forward_min: u64, backward_min: u64) -> bool {
-    if forward_min >= m.cost || backward_min >= m.cost || forward_min >= m.cost - backward_min {
-        if m.cost == U64_INF {
-            m.saw_overflow = true
-        }
-        return true
+priv fn MeetingPoint.should_stop(m: MeetingPoint, forward_min: u64, backward_min: u64) -> bool {
+    forward_min >= m.cost || backward_min >= m.cost || forward_min >= m.cost - backward_min
+}
+
+@inline(always)
+priv fn MeetingPoint.record_overflow_if_unmet(mut m: MeetingPoint) {
+    if m.cost == U64_INF {
+        m.saw_overflow = true
     }
-    false
 }
 
 @inline(always)
@@ -1077,22 +1073,10 @@ priv fn MeetingPoint.consider(mut m: MeetingPoint, own_dist: u64, other_dist: u6
     }
 }
 
-/// Read-only predecessor lookup shared by dense and sparse bidirectional path reconstruction.
-priv trait PredecessorLookup {
-    fn predecessor_of(table: Self, node: u32) -> u32
-}
-
 impl PredecessorLookup for SparseDistMap {
     @inline(always)
     fn predecessor_of(table: SparseDistMap, node: u32) -> u32 {
         table.get_pred(node)
-    }
-}
-
-impl PredecessorLookup for PredecessorTable {
-    @inline(always)
-    fn predecessor_of(table: PredecessorTable, node: u32) -> u32 {
-        table.entries[node.to_u64()]
     }
 }
 
@@ -1104,26 +1088,9 @@ priv fn reconstruct_bidirectional<P: PredecessorLookup>(
     backward_pred: P,
     n: u64,
 ) -> Option<Vec<NodeId>> {
-    if meet.to_u64() >= n {
+    let .Some(path) = reconstruct_path_with(start, NodeId { raw: meet }, forward_pred, n) else {
         return .None
     }
-    let path = Vec.with_capacity<NodeId>(16)
-    let cur = meet
-    let steps: u64 = 0
-    while cur != start.raw {
-        if steps >= n {
-            return .None
-        }
-        path.push(NodeId { raw: cur })
-        let prev = forward_pred.predecessor_of(cur)
-        if prev == NONE_IDX || prev.to_u64() >= n {
-            return .None
-        }
-        cur = prev
-        steps += 1
-    }
-    path.push(start)
-    path.reverse()
     let backward_node = backward_pred.predecessor_of(meet)
     let backward_steps: u64 = 0
     while backward_node != NONE_IDX && backward_steps < n {
@@ -1243,6 +1210,7 @@ priv fn bidirectional_dijkstra_sparse_u64<G: WeightedAdj<u64>>(
             let forward_min = forward_heap.peek_key()
             let backward_min = backward_heap.peek_key()
             if meeting.should_stop(forward_min, backward_min) {
+                meeting.record_overflow_if_unmet()
                 break
             }
             if forward_min <= backward_min {
@@ -1349,6 +1317,7 @@ priv fn bidirectional_dijkstra_u64<G: WeightedAdj<u64>>(
             let forward_min = forward_heap.peek_key()
             let backward_min = backward_heap.peek_key()
             if meeting.should_stop(forward_min, backward_min) {
+                meeting.record_overflow_if_unmet()
                 break
             }
             if forward_min <= backward_min {
@@ -1400,13 +1369,15 @@ priv fn bidirectional_dijkstra_cost_u64<G: WeightedAdj<u64>>(
 // Active-bitset Gauss-Seidel Bellman-Ford (i64, f64, and exact f64 fallback)
 // ============================================================================
 
-/// Active-bitset scheduler for Gauss-Seidel Bellman-Ford, backed by two adjacent `words`-wide
-/// halves in one flat slice to avoid per-write `Vec` copy-on-write checks.
+/// Active-bitset scheduler for Gauss-Seidel Bellman-Ford, storing two adjacent `words`-wide halves
+/// in one flat mutable slice (keeping slice-level writes with no per-write `Vec` copy-on-write
+/// checks) so `advance` swaps `current_base` and `next_base` in `O(1)` instead of copying and
+/// clearing `words` entries each round.
 ///
 /// Relaxing `u -> v` with `v > u` activates `v` in the current round (either in the caller's
 /// in-flight `word` or a strictly later word of the current half); `v <= u` defers `v` to the next
 /// half. Because every word of the current half is cleared by `take_word` and never rewritten at or
-/// behind the scan cursor, `advance` swaps `current_base` and `next_base` in `O(1)`.
+/// behind the scan cursor, the finished half is already zeroed when `advance` swaps the bases.
 @derive(Copy)
 priv struct ActiveFrontier {
     priv bits: [u64],
@@ -1483,7 +1454,7 @@ priv const F64_FRACTION_MASK: u64 = 0x000F_FFFF_FFFF_FFFF
 @overflow(wrap)
 priv fn f64_acc_add(mut acc: [u64], base: u64, val: f64) {
     let bits = val.to_bits()
-    let neg = (bits >> 63) != 0
+    let is_negative = (bits >> 63) != 0
     let exp = (bits >> 52) & 0x7FF
     let frac = bits & F64_FRACTION_MASK
     let (mant, shift) = if exp == 0 {
@@ -1498,7 +1469,7 @@ priv fn f64_acc_add(mut acc: [u64], base: u64, val: f64) {
     let b = shift & 63
     let lo = mant << b
     let hi = if b != 0 { mant >> (64 - b) } else { 0 }
-    if !neg {
+    if !is_negative {
         let a0 = acc[base + w]
         let s0 = a0 + lo
         let carry: u64 = if s0 < a0 { 1 } else { 0 }
@@ -1539,16 +1510,16 @@ priv fn f64_acc_add(mut acc: [u64], base: u64, val: f64) {
 }
 
 @cold
-priv fn f64_acc_is_neg(acc: [u64], base: u64) -> bool {
+priv fn f64_acc_is_negative(acc: [u64], base: u64) -> bool {
     (acc[base + F64_ACC_LIMBS - 1] >> 63) != 0
 }
 
 @cold
 priv fn f64_acc_lt(a: [u64], a_base: u64, b: [u64], b_base: u64) -> bool {
-    let a_neg = f64_acc_is_neg(a, a_base)
-    let b_neg = f64_acc_is_neg(b, b_base)
-    if a_neg != b_neg {
-        return a_neg
+    let a_negative = f64_acc_is_negative(a, a_base)
+    let b_negative = f64_acc_is_negative(b, b_base)
+    if a_negative != b_negative {
+        return a_negative
     }
     for step in 0..F64_ACC_LIMBS {
         let i = F64_ACC_LIMBS - 1 - step
@@ -1566,9 +1537,9 @@ priv fn f64_acc_lt(a: [u64], a_base: u64, b: [u64], b_base: u64) -> bool {
 @cold
 @overflow(wrap)
 priv fn f64_acc_to_f64(acc: [u64], base: u64) -> Option<f64> {
-    let neg = f64_acc_is_neg(acc, base)
+    let is_negative = f64_acc_is_negative(acc, base)
     let mag: [u64; 35] = [0; 35]
-    if !neg {
+    if !is_negative {
         for i in 0..F64_ACC_LIMBS {
             mag[i] = acc[base + i]
         }
@@ -1595,7 +1566,7 @@ priv fn f64_acc_to_f64(acc: [u64], base: u64) -> Option<f64> {
     if !any {
         return .Some(0.0)
     }
-    let sign_bit: u64 = if neg { 1 << 63 } else { 0 }
+    let sign_bit: u64 = if is_negative { 1 << 63 } else { 0 }
     let msb = top * 64 + (63 - mag[top].leading_zeros())
     if msb <= 52 {
         return .Some(std.f64.from_bits(sign_bit | mag[0]))
@@ -1715,7 +1686,7 @@ priv fn f64_cycle_is_negative<G: WeightedAdj<f64>>(
         f64_acc_add(mut acc, 0, w)
         cur = prev
         if cur == node.raw {
-            return f64_acc_is_neg(acc, 0)
+            return f64_acc_is_negative(acc, 0)
         }
     }
     false

@@ -491,14 +491,14 @@ test "f64 superaccumulator addition comparison and rounding are exact" {
     f64_acc_add(mut a, 0u64, m)
     f64_acc_add(mut a, 0u64, tiny)
     f64_acc_add(mut a, 0u64, -m)
-    assert !f64_acc_is_neg(a, 0u64)
+    assert !f64_acc_is_negative(a, 0u64)
     assert f64_acc_to_f64(a, 0u64) == .Some(tiny)
 
     let b: [u64; 35] = [0u64; 35]
     f64_acc_add(mut b, 0u64, m)
     f64_acc_add(mut b, 0u64, -tiny)
     f64_acc_add(mut b, 0u64, -m)
-    assert f64_acc_is_neg(b, 0u64)
+    assert f64_acc_is_negative(b, 0u64)
     assert f64_acc_to_f64(b, 0u64) == .Some(-tiny)
 
     let c: [u64; 35] = [0u64; 35]
@@ -536,7 +536,7 @@ test "f64 superaccumulator addition comparison and rounding are exact" {
     let z: [u64; 35] = [0u64; 35]
     f64_acc_add(mut z, 0u64, -0.0)
     f64_acc_add(mut z, 0u64, 0.0)
-    assert !f64_acc_is_neg(z, 0u64)
+    assert !f64_acc_is_negative(z, 0u64)
     assert f64_acc_to_f64(z, 0u64) == .Some(0.0)
 
     let one_a: [u64; 35] = [0u64; 35]

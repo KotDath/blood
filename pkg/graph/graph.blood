@@ -560,34 +560,59 @@ pub struct PathF64 {
     pub nodes: Vec<NodeId>,
 }
 
+/// Read-only predecessor lookup shared by single-source and bidirectional path reconstruction.
+priv trait PredecessorLookup {
+    fn predecessor_of(table: Self, node: u32) -> u32
+}
+
+@derive(Copy)
+priv struct PredecessorTable {
+    priv entries: [u32],
+}
+
+impl PredecessorLookup for PredecessorTable {
+    @inline(always)
+    fn predecessor_of(table: PredecessorTable, node: u32) -> u32 {
+        table.entries[node.to_u64()]
+    }
+}
+
+/// Reconstructs `[start, ..., target]` by walking `pred` backwards (at most `n` steps) and reversing.
+priv fn reconstruct_path_with<P: PredecessorLookup>(
+    start: NodeId,
+    target: NodeId,
+    pred: P,
+    n: u64,
+) -> Option<Vec<NodeId>> {
+    let cur = target.raw
+    if cur.to_u64() >= n {
+        return .None
+    }
+    let path = Vec.with_capacity(8)
+    let steps = 0
+    while cur != start.raw {
+        if steps >= n {
+            return .None
+        }
+        path.push(NodeId { raw: cur })
+        let prev = pred.predecessor_of(cur)
+        if prev == NONE_IDX || prev.to_u64() >= n {
+            return .None
+        }
+        cur = prev
+        steps += 1
+    }
+    path.push(start)
+    path.reverse()
+    .Some(move path)
+}
+
 /// Reconstructs `[start, ..., target]` by walking `pred` backwards and reversing.
 priv fn reconstruct_path(start: NodeId, target: NodeId, pred: [u32], reachable: bool) -> Option<Vec<NodeId>> {
     if !reachable {
         return .None
     }
-    let n: u64 = pred.len
-    let start_i: u32 = start.raw
-    let cur: u32 = target.raw
-    if cur.to_u64() >= n {
-        return .None
-    }
-    let path: Vec<NodeId> = Vec.with_capacity<NodeId>(8u64)
-    let steps: u64 = 0u64
-    while cur != start_i {
-        if steps >= n {
-            return .None
-        }
-        path.push(NodeId { raw: cur })
-        let p: u32 = pred[cur.to_u64()]
-        if p == NONE_IDX || p.to_u64() >= n {
-            return .None
-        }
-        cur = p
-        steps += 1u64
-    }
-    path.push(start)
-    path.reverse()
-    .Some(move path)
+    reconstruct_path_with(start, target, PredecessorTable { entries: pred }, pred.len())
 }
 
 /// Replaces `place` with `value` and returns the prior contents without cloning.
