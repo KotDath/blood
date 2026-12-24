@@ -2800,7 +2800,7 @@ test "w4 try_search_walked_mapped guards, copy_options, and walked mmap vs no-mm
                 assert wf.lseek((sw_over_len - 1u64).to_i64(), std.os.SEEK_SET)? == sw_over_len - 1u64
                 std.sys.Fs.write_all(wf, b"\n")?
             }
-            let large_path: str = std.path.join(root, "sparse_stream_large.bin")
+            let large_path: str = std.path.join(root, "sparse_explicit_large.bin")
             {
                 let wf: std.os.Fd = std.sys.Fs.open(large_path, .Truncate)?
                 defer std.os.close_quiet(move wf)

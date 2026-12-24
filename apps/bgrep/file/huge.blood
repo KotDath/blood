@@ -91,7 +91,7 @@ const WALK_MMAP_MAX: u64 = 134_217_728u64
 /// line-number passes stay L2-resident; delegates to [[search_mapped_rest]] on any late NUL past
 /// `checked` so `rg`'s mapped-file binary semantics hold identically. Mapping failures (such as
 /// `ENOMEM` or sizes past `i64::MAX`) return `.None` to fall back to streaming, matching
-/// `finish_late_nul` and `search_multiline_fd`.
+/// [[finish_late_nul]] and [[search_multiline_fd]].
 fn try_search_huge_mapped_lines(
     path: [u8], opts: Options, e: Engine, fd: std.os.Fd, size: u64, origin: PathOrigin,
     mut carry: std.bytes.Bytes, mut sink: std.bytes.Bytes, mut ctx: Ctx, paint: Paint,
