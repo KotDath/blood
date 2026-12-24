@@ -5,13 +5,15 @@
 typedef struct {
     GLuint program, vao, instances, clips;
     GLuint canvas, canvas_vao;
-    GLuint image_program, image_vao, textures[256];
+    GLuint image_program, image_vao, textures[256], external[64], backdrop;
     GLint viewport, scale;
 } AuroraQuads;
 
 uint32_t aurora_image_upload(AuroraQuads *q, uint64_t id, const uint8_t *rgba,
                              uint64_t len, uint64_t width, uint64_t height);
 bool aurora_image_release(AuroraQuads *q, uint64_t id);
+bool aurora_external(AuroraQuads *q, uint64_t slot, const uint8_t *pixels, uint64_t len,
+                     uint64_t width, uint64_t height, uint64_t stride, uint64_t order);
 bool aurora_images_draw(const AuroraQuads *q, const ImageInst *images, size_t count,
                         const ClipRect *clips, size_t nc, float width, float height, float scale);
 
@@ -26,7 +28,7 @@ struct UiText *aurora_fonts(AuroraText *t);
 bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
                       const IconRun *icons, size_t icon_count, bool overlay, int band,
                       const uint8_t *bytes, size_t length, const ClipRect *table,
-                      size_t table_len, int width, int height, float scale);
+                      size_t table_len, int width, int height, float scale, bool light);
 
 // Requires a current ES 3 context. The caller owns the framebuffer and viewport.
 bool aurora_quads_init(AuroraQuads *q);

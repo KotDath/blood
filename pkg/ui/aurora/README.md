@@ -30,6 +30,25 @@ cmake --build host -j4
 (cd host && ctest --output-on-failure)
 ```
 
+For the upstream `pkg/ui/examples/smoke.blood` showcase, build a second
+archive and select its exported entry. The example verifies text, strokes,
+checkerboard and external BGRA pixels in Blood before presenting live frames.
+The host test requires a successful readback and at least two live frames.
+
+```sh
+cmake -DTARGET_CPU=x64 -DAURORA_SHOWCASE=ON -P "$src/core.cmake"
+core=/absolute/path/to/showcase-x64-HASH.a
+cmake -S "$src" -B showcase -DCORE_ARCHIVE="$core" \
+  -DAURORA_ENTRY=blood_aurora_showcase -DTEXT_PROTOCOL="$TEXT_PROTOCOL"
+cmake --build showcase -j4
+(cd showcase && ctest --output-on-failure)
+```
+
+In DevKit use the same archive and entry options with the target toolchain.
+Run the resulting executable with `--wayland-test` on the emulator, or
+without arguments for continuous rendering (Escape quits). `aurora-wake-test`
+checks cross-thread posting, one-shot FD readiness, rearm and cancellation.
+
 `core.cmake` strips desktop link directives in a temporary copy of the
 workspace. The original Linux backend is untouched. The standalone GPU
 test needs no Blood archive. It checks gradients, shadows, clipping,
@@ -64,7 +83,7 @@ and m4 available (set `-DMESON=/path/to/meson.py` for an unpacked Meson):
 cmake -S "$src" -B "$out/sdk-build" -DAURORA_RPM=ON \
   -DCORE_ARCHIVE="$core" -DTEXT_PROTOCOL="$TEXT_PROTOCOL" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$out/sdk-build" --target rpm -j4
-rpm=$(echo "$out"/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0*.rpm)
+rpm="$out/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0.1-5.x86_64.rpm"
 rpm-validator -p regular --color never "$rpm"
 ```
 
@@ -98,7 +117,7 @@ Copy the signed x86_64 package to the emulator's Downloads directory.
 In an unlocked user session:
 
 ```sh
-rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-4.x86_64.rpm"
+rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-5.x86_64.rpm"
 gdbus call --system --dest ru.omp.APM --object-path /ru/omp/APM \
   --method ru.omp.APM.Install "$rpm" '{}'
 # After APM reports success:
@@ -123,17 +142,24 @@ The exported function takes `(width: f32, height: f32) -> u8` and calls
 the counter. Provide matching desktop and spec files for a different ID.
 
 The host handles one maximized window, one touch contact or left mouse
-button, wheel, hardware keys via the compositor's XKB map, UTF-8 Wayland
+button, wheel, hardware keys via the compositor's XKB map, key repeat
+when the compositor advertises a positive rate, UTF-8 Wayland
 clipboard (up to 1 MiB), system IME and hide/restore/close. Interactive scale uses
 the short edge divided by 360, clamped to 1–3, times the user zoom.
-Scripted tests use 2 px/pt. The IME cursor ABI carries selection offsets
+Scale is reduced to fit larger requested logical sizes. The scripted
+counter test uses 2 px/pt. The IME cursor ABI carries selection offsets
 without surrounding text; predictive replacement is limited.
 
 FreeType and HarfBuzz provide measurement and atlas rendering. The GLES
 passes respect base/overlay draw bands: rounded fills, borders, gradients
 and shadows, triangles, uploaded RGBA images, strokes, Unicode icon
-fallbacks and text. Limits: 256 image slots, 512 clips/runs/icons combined,
+fallbacks and text. Offscreen passes support top-down BGRA8 sRGB readback.
+External slots accept CPU uploads in RGBA or BGRA order with row padding.
+Limits: 256 image slots, 64 external slots, 512 clips/runs/icons combined,
 4096 glyphs per pass. Curved dash spacing uses the curve parameter and
-rounded shadows use a distance approximation. Glass, frost, custom materials,
-external textures, hardware key repeat, accessibility and desktop
-multi-window services remain unsupported.
+rounded shadows use a distance approximation. Glass rims, glow and squircles
+use fragment shaders. Frost samples a snapshot taken before the quad batch.
+Clipboard persistence after the source exits depends on the compositor.
+The ABI also includes optional operations that return unsupported, including
+native window glass, custom materials, accessibility, global hotkeys and
+desktop multi-window services.

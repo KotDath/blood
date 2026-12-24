@@ -1,4 +1,5 @@
 #include "input.h"
+#include "wake.h"
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,34 +33,41 @@ int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev, uint8
     while (!in->length && !in->failed) {
         if (display && wl_display_dispatch_pending(display) < 0) return -1;
         if (in->length || in->failed) break;
+        if (wake_next(ev)) return 0;
         int timeout = -1;
-        if (deadline != UINT64_MAX) {
+        uint64_t wake = in->repeat_at && in->repeat_at < deadline ? in->repeat_at : deadline;
+        if (wake != UINT64_MAX) {
             uint64_t now = input_now();
-            if (now >= deadline) {
+            if (in->repeat_at && now >= in->repeat_at) {
+                keyboard_repeat(in, now);
+                continue;
+            }
+            if (now >= wake) {
                 input_push(in, 1, 0, 0);
                 break;
             }
-            uint64_t ms = (deadline - now - 1) / 1000000 + 1;
+            uint64_t ms = (wake - now - 1) / 1000000 + 1;
             timeout = ms > INT_MAX ? INT_MAX : (int)ms;
         }
         if (!display && timeout < 0) return -1;
-        struct pollfd fd = {.fd = display ? wl_display_get_fd(display) : -1, .events = POLLIN};
+        struct pollfd fd[] = {{.fd = display ? wl_display_get_fd(display) : -1, .events = POLLIN},
+                              {.fd = in->wake_fd, .events = POLLIN}};
         if (display && wl_display_prepare_read(display) < 0) continue;
         if (display && wl_display_flush(display) < 0) {
             if (errno != EAGAIN) {
                 wl_display_cancel_read(display);
                 return -1;
             }
-            fd.events |= POLLOUT;
+            fd[0].events |= POLLOUT;
         }
-        int result = poll(&fd, 1, timeout);
+        int result = poll(fd, 2, timeout);
         int error = errno;
         if (display) {
-            if (result > 0 && (fd.revents & POLLIN)) {
+            if (result > 0 && (fd[0].revents & POLLIN)) {
                 if (wl_display_read_events(display) < 0) return -1;
             } else wl_display_cancel_read(display);
         }
-        if ((result < 0 && error != EINTR) || (fd.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+        if ((result < 0 && error != EINTR) || ((fd[0].revents|fd[1].revents) & (POLLERR | POLLHUP | POLLNVAL))) return -1;
     }
     if (in->failed) return -1;
     *ev = in->queue[in->head];
@@ -137,7 +145,7 @@ static void pointer_move(void *data, struct wl_pointer *p, uint32_t time, wl_fix
     AuroraInput *in = data;
     in->px = coord(in,x);
     in->py = coord(in,y);
-    if (in->pressed) input_push(in, MOVE, in->px, in->py);
+    if (in->inside && !in->touching) input_push(in, MOVE, in->px, in->py);
 }
 
 static void button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
@@ -184,9 +192,13 @@ static void capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     }
 }
 
-void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id) {
-    static const struct wl_seat_listener listener = {.capabilities = capabilities};
-    in->seat = wl_registry_bind(reg, id, &wl_seat_interface, 1);
+static void seat_name(void *data, struct wl_seat *seat, const char *name) {
+    (void)data; (void)seat; (void)name;
+}
+
+void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id, uint32_t version) {
+    static const struct wl_seat_listener listener = {.capabilities = capabilities, .name=seat_name};
+    in->seat = wl_registry_bind(reg, id, &wl_seat_interface, version < 4 ? version : 4);
     if (!in->seat || wl_seat_add_listener(in->seat, &listener, in)) in->failed = true;
 }
 

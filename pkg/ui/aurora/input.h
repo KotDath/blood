@@ -4,6 +4,7 @@
 
 typedef struct {
     float scale;
+    int wake_fd;
     struct wl_surface *surface;
     struct wl_seat *seat;
     struct wl_touch *touch;
@@ -11,6 +12,8 @@ typedef struct {
     struct wl_keyboard *keyboard;
     struct xkb_state *keys;
     uint32_t selection_serial, mods;
+    uint32_t repeat_code;
+    uint64_t repeat_at, repeat_delay, repeat_interval;
     bool keyboard_focus;
     HostEvent queue[32];
     char *payload[32];
@@ -27,7 +30,8 @@ typedef struct {
     int32_t finger, tx, ty, px, py;
 } AuroraInput;
 
-void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id);
+void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id, uint32_t version);
+void keyboard_repeat(AuroraInput *in, uint64_t now);
 void keyboard_bind(AuroraInput *in, struct wl_seat *seat, bool available);
 void input_close(AuroraInput *in);
 void input_push(AuroraInput *in, uint32_t kind, int32_t x, int32_t y);

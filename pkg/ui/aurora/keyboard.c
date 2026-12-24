@@ -9,6 +9,7 @@ static void keymap(void *data, struct wl_keyboard *keyboard, uint32_t format, in
     (void)keyboard;
     AuroraInput *in = data;
     struct stat st;
+    in->repeat_at = 0;
     xkb_state_unref(in->keys);
     in->keys = NULL;
     if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || !size || size > 16 * 1024 * 1024 ||
@@ -49,6 +50,7 @@ static void leave(void *data, struct wl_keyboard *keyboard, uint32_t serial, str
     AuroraInput *in = data;
     if (in->keyboard_focus) input_push(in, UI_EV_BLUR, 0, 0);
     in->keyboard_focus = false;
+    in->repeat_at = 0;
     in->mods = in->selection_serial = 0;
 }
 
@@ -95,12 +97,7 @@ static int32_t named(xkb_keysym_t sym) {
     }
 }
 
-static void key(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t time,
-                uint32_t code, uint32_t state) {
-    (void)keyboard; (void)time;
-    AuroraInput *in = data;
-    if (!in->keyboard_focus || !in->keys || code > UINT32_MAX-8) return;
-    in->selection_serial = serial;
+static void emit_key(AuroraInput *in, uint32_t code, uint32_t state) {
     xkb_keysym_t sym = xkb_state_key_get_one_sym(in->keys, code+8);
     int32_t value = named(sym);
     bool chord = (in->mods & (UI_MOD_CMD | UI_MOD_CTRL)) != 0;
@@ -112,9 +109,39 @@ static void key(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint3
     }
 }
 
+static void repeat_info(void *data, struct wl_keyboard *keyboard, int32_t rate, int32_t delay) {
+    (void)keyboard;
+    AuroraInput *in = data;
+    in->repeat_at = 0;
+    in->repeat_interval = rate > 0 ? 1000000000u / (rate > 200 ? 200 : rate) : 0;
+    in->repeat_delay = delay > 0 ? (uint64_t)delay * 1000000 : 0;
+}
+
+static void key(void *data, struct wl_keyboard *keyboard, uint32_t serial, uint32_t time,
+                uint32_t code, uint32_t state) {
+    (void)keyboard; (void)time;
+    AuroraInput *in = data;
+    if (!in->keyboard_focus || !in->keys || code > UINT32_MAX-8) return;
+    in->selection_serial = serial;
+    if (!state && code == in->repeat_code) in->repeat_at = 0;
+    if (state && in->repeat_interval && xkb_keymap_key_repeats(xkb_state_get_keymap(in->keys),code+8)) {
+        in->repeat_code = code;
+        in->repeat_at = input_now() + in->repeat_delay;
+    }
+    emit_key(in,code,state);
+}
+
+void keyboard_repeat(AuroraInput *in, uint64_t now) {
+    in->repeat_at = now + in->repeat_interval;
+    in->mods |= UI_MOD_REPEAT;
+    emit_key(in,in->repeat_code,1);
+    in->mods &= ~UI_MOD_REPEAT;
+}
+
 void keyboard_bind(AuroraInput *in, struct wl_seat *seat, bool available) {
     static const struct wl_keyboard_listener listener = {
-        .keymap=keymap, .enter=enter, .leave=leave, .key=key, .modifiers=modifiers
+        .keymap=keymap, .enter=enter, .leave=leave, .key=key, .modifiers=modifiers,
+        .repeat_info=repeat_info
     };
     if (available && !in->keyboard) {
         in->keyboard = wl_seat_get_keyboard(seat);

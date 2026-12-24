@@ -19,6 +19,22 @@ Workspace {
 file(COPY "${root}/std" DESTINATION "${stage}" FILES_MATCHING PATTERN "*.blood")
 file(COPY "${root}/pkg/abi" "${root}/pkg/ui" DESTINATION "${stage}/pkg"
      FILES_MATCHING PATTERN "*.blood")
+set(example counter)
+if(AURORA_SHOWCASE)
+    set(example showcase)
+    file(REMOVE "${stage}/pkg/ui/aurora/counter.blood")
+    configure_file("${root}/pkg/ui/examples/smoke.blood" "${stage}/pkg/ui/aurora/smoke.blood" COPYONLY)
+    file(WRITE "${stage}/pkg/ui/aurora/showcase.blood" [=[
+namespace ui.aurora
+
+@export("blood_aurora_showcase")
+pub fn showcase(width: f32, height: f32) -> u8 needs { ui.WindowHost } {
+    let _ = width
+    let _ = height
+    ui.smoke.run()
+}
+]=])
+endif()
 file(READ "${root}/pkg/ui/package.blood" manifest)
 string(FIND "${manifest}" "        common: Link" start)
 string(FIND "${manifest}" "    } }" end)
@@ -36,7 +52,7 @@ if(NOT result EQUAL 0)
 endif()
 # SDK bind mounts may retain a previous inode after an atomic replacement.
 file(SHA256 "${stage}/core.a" digest)
-set(archive "${CMAKE_CURRENT_BINARY_DIR}/counter-${TARGET_CPU}-${digest}.a")
+set(archive "${CMAKE_CURRENT_BINARY_DIR}/${example}-${TARGET_CPU}-${digest}.a")
 configure_file("${stage}/core.a" "${archive}" COPYONLY)
 file(REMOVE_RECURSE "${stage}")
 message(STATUS "Link this archive in the Aurora SDK: ${archive}")

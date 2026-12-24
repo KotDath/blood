@@ -2,13 +2,13 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #ifdef AURORA_COUNTER
 #include "../linux/ui_linux.h"
 #include "../ui_host_abi.h"
 #include "../ui_clips.h"
 #include "../ui_icons.h"
 #include <math.h>
-#include <stdlib.h>
 #endif
 
 // Instance attributes avoid vertex-stage storage buffers on GLES 3.0.
@@ -24,6 +24,8 @@ static const char vertex[] =
     "layout(location=7) in vec4 clipRadii;\n"
     "layout(location=8) in vec4 shadow;\n"
     "layout(location=9) in uint kind;\n"
+    "layout(location=10) in uint flags;\n"
+    "flat out highp uint options; flat out vec4 details;\n"
     "flat out vec4 effects;\n"
     "flat out highp uint shape;\n"
     "flat out vec4 maskBox, maskRadii;\n"
@@ -34,6 +36,7 @@ static const char vertex[] =
     "void main() {\n"
     "  vec2 uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);\n"
     "  effects = shadow; shape = kind;\n"
+    "  options=flags; details=border;\n"
     "  float pad = kind==0u && shadow.x>0.01 && shadow.w>0.001 ? shadow.x*2.4+abs(shadow.y)+2.0 : 0.0;\n"
     "  pt = rect.xy + rect.zw * uv + (2.0*uv-1.0)*pad;\n"
     "  gl_Position = vec4(pt / viewport * vec2(2,-2) + vec2(-1,1), 0, 1);\n"
@@ -51,12 +54,18 @@ static const char fragment[] =
     "flat in vec4 maskBox, maskRadii;\n"
     "flat in vec4 effects;\n"
     "flat in highp uint shape;\n"
+    "flat in highp uint options; flat in vec4 details;\n"
+    "uniform highp sampler2D backdrop;\n"
     "uniform float scale;\n"
     "out vec4 color;\n"
-    "float distanceBox(vec2 p, vec2 h, vec4 radii) {\n"
+    "float distanceBox(vec2 p, vec2 h, vec4 radii, bool continuous) {\n"
     "  vec2 pair=p.x>0.0?radii.yz:radii.xw;\n"
     "  float r=clamp(p.y>0.0?pair.y:pair.x,0.0,min(h.x,h.y));\n"
     "  vec2 d=abs(p)-h+r;\n"
+    "  if(continuous && r>1.5 && min(d.x,d.y)>0.0){\n"
+    "    float e=mix(2.7,2.0,smoothstep(0.55,0.95,r/min(h.x,h.y)));\n"
+    "    vec2 v=pow(d/r,vec2(e)); return r*(pow(v.x+v.y,1.0/e)-1.0);\n"
+    "  }\n"
     "  return length(max(d,0.0))+min(max(d.x,d.y),0.0)-r;\n"
     "}\n"
     "float coverage(float d) { return clamp(0.5-d*scale,0.0,1.0); }\n"
@@ -69,14 +78,46 @@ static const char fragment[] =
     "      any(greaterThanEqual(pt, bounds.xy + bounds.zw)))) discard;\n"
     "  vec2 h = box.zw * 0.5;\n"
     "  vec2 p = pt - box.xy - h;\n"
-    "  float sdf=distanceBox(p,h,corners), cov=coverage(sdf);\n"
+    "  float sdf=distanceBox(p,h,corners,(options&1u)!=0u), cov=coverage(sdf);\n"
     "  vec2 mh=maskBox.zw*0.5;\n"
-    "  float mask=maskBox==vec4(0)?1.0:coverage(distanceBox(pt-maskBox.xy-mh,mh,maskRadii));\n"
+    "  float mask=(options&32u)==0u?1.0:coverage(distanceBox(pt-maskBox.xy-mh,mh,maskRadii,false));\n"
     "  float edge=max(cov-coverage(sdf+thickness),0.0);\n"
+    "  if(shape==4u){\n"
+    "    vec2 v=p/max(h,vec2(0.0001)); float d2=dot(v,v); if(d2>=1.0)discard;\n"
+    "    float sigma=effects.x>0.01?effects.x:0.45; float k=0.5/(sigma*sigma);\n"
+    "    color=ink*mask*(1.0-d2)*(exp(-k*d2)-exp(-k))/max(1.0-exp(-k),0.00001);return;\n"
+    "  }\n"
+    "  vec4 base=vec4(0);\n"
+    "  if((options&16u)!=0u && details.w>0.0 && cov>0.0){\n"
+    "    vec2 dim=vec2(textureSize(backdrop,0)); float sum=0.0;\n"
+    "    for(int y=-2;y<=2;y++)for(int x=-2;x<=2;x++){\n"
+    "      vec2 o=vec2(x,y);float weight=exp(-0.4*dot(o,o));sum+=weight;\n"
+    "      base+=texture(backdrop,(gl_FragCoord.xy+o*scale*2.0)/dim)*weight;\n"
+    "    }\n"
+    "    base*=details.w*cov/sum;\n"
+    "  }\n"
+    "  if(shape==2u||shape==3u){\n"
+    "    vec2 k=min(vec2(max(12.0,1.25*max(max(corners.x,corners.y),max(corners.z,corners.w)))),max(h*0.85,vec2(2)));\n"
+    "    vec2 v=exp(-max(h-p,vec2(0))/k)-exp(-max(h+p,vec2(0))/k);\n"
+    "    vec2 n=v*inversesqrt(dot(v,v)+0.015); float top=max(-n.y,0.0),bot=max(n.y,0.0);\n"
+    "    float diag=dot(n,normalize(vec2(0.65,0.76)));\n"
+    "    float tl=pow(max(-diag,0.0),2.1),br=pow(max(diag,0.0),2.4);\n"
+    "    vec3 hi=rim.a>0.0005?rim.rgb/max(0.001,max(rim.r,max(rim.g,rim.b))):vec3(1);\n"
+    "    float sheen=exp(-5.2*clamp((pt.y-box.y)/max(box.w,1.0),0.0,1.0))*effects.z*cov;\n"
+    "    vec4 c=ink*cov+vec4(hi*sheen,sheen*0.4);c.a=min(c.a,1.0);\n"
+    "    float f=exp(-max(-sdf,0.0)/(max(details.y,1.0)*0.36))*cov*details.z;\n"
+    "    f*=shape==3u?0.45+0.65*top:0.72+0.28*top+0.14*bot+effects.y*(0.25*tl+0.18*br);\n"
+    "    vec4 glow=vec4(hi*f,min(f*0.82,0.88));c=glow+c*(1.0-glow.a);\n"
+    "    float ring=max(cov-coverage(sdf+max(thickness,0.5)),0.0);\n"
+    "    vec4 b=rim*ring*(shape==3u?0.30+0.85*top:0.45+0.55*top+0.25*bot+effects.x*(0.35*tl+0.22*br));\n"
+    "    if((options&16u)==0u)b.rgb+=vec3(max(-n.x,0.0),abs(n.y)*0.5,max(n.x,0.0))*details.w*ring*(0.35+0.65*(tl+br))*0.35;\n"
+    "    c=b+c*(1.0-min(b.a,1.0));color=(c+base*(1.0-c.a))*mask;return;\n"
+    "  }\n"
     "  if(shape==5u) {\n"
     "    vec2 uv=clamp((pt-box.xy)/max(box.zw,vec2(1)),0.0,1.0);\n"
     "    float a=clamp(effects.y,0.0,1.0)*edge;\n"
-    "    color=(vec4(a)+mix(ink,rim,effects.x>0.5?uv.y:uv.x)*(cov-a))*mask;\n"
+    "    color=vec4(a)+mix(ink,rim,effects.x>0.5?uv.y:uv.x)*(cov-a);\n"
+    "    color=(color+base*(1.0-color.a))*mask;\n"
     "    return;\n"
     "  }\n"
     "  color=rim*edge+ink*(cov-edge*rim.a);\n"
@@ -84,10 +125,10 @@ static const char fragment[] =
     "    vec2 s=p-vec2(0,effects.y);\n"
     "    float k=0.70710678/max(0.5,effects.x*0.5);\n"
     "    vec2 g=0.5*(erf2((h-s)*k)+erf2((h+s)*k));\n"
-    "    float blur=corners==vec4(0)?g.x*g.y:0.5*(1.0-erf2(vec2(distanceBox(s,h,corners)*k)).x);\n"
+    "    float blur=corners==vec4(0)?g.x*g.y:0.5*(1.0-erf2(vec2(distanceBox(s,h,corners,false)*k)).x);\n"
     "    color.a+=(1.0-color.a)*blur*effects.w;\n"
     "  }\n"
-    "  color*=mask;\n"
+    "  color=(color+base*(1.0-color.a))*mask;\n"
     "}\n";
 
 // Both Canvas records occupy four 16-byte lanes. Integer attributes preserve
@@ -232,6 +273,37 @@ bool aurora_image_release(AuroraQuads *q, uint64_t id) {
     return true;
 }
 
+bool aurora_external(AuroraQuads *q, uint64_t slot, const uint8_t *pixels, uint64_t len,
+                     uint64_t width, uint64_t height, uint64_t stride, uint64_t order) {
+    if (!slot || slot>64 || !pixels || !width || !height || width>16384 || height>16384 ||
+        stride<width*4 || stride>len/height || order>1) return false;
+    GLint limit=0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE,&limit);
+    if (width>(unsigned)limit || height>(unsigned)limit) return false;
+    uint8_t *rgba=malloc(width*height*4);
+    if (!rgba) return false;
+    for (size_t y=0;y<height;y++) {
+        uint8_t *row=rgba+y*width*4;
+        memcpy(row,pixels+y*stride,width*4);
+        if (order) for (size_t x=0;x<width*4;x+=4) {
+            uint8_t b=row[x]; row[x]=row[x+2]; row[x+2]=b;
+        }
+    }
+    GLuint tex=0;
+    glGenTextures(1,&tex);
+    glBindTexture(GL_TEXTURE_2D,tex);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_SRGB8_ALPHA8,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+    free(rgba);
+    if (glGetError()) { glDeleteTextures(1,&tex);return false; }
+    glDeleteTextures(1,&q->external[slot-1]);
+    q->external[slot-1]=tex;
+    return true;
+}
+
 bool aurora_images_draw(const AuroraQuads *q, const ImageInst *images, size_t count,
                         const ClipRect *clips, size_t nc, float width, float height, float scale) {
     if (!count) return true;
@@ -249,7 +321,11 @@ bool aurora_images_draw(const AuroraQuads *q, const ImageInst *images, size_t co
     glActiveTexture(GL_TEXTURE0);
     for (size_t i=0;i<count;i++) {
         const ImageInst *m=images+i;
-        if (!m->image || m->image>256 || !q->textures[m->image-1]) continue;
+        bool external=(m->image&0x80000000u)!=0;
+        uint32_t slot=m->image&0x7fffffffu;
+        if (!slot || slot>(external?64u:256u)) continue;
+        GLuint texture=external?q->external[slot-1]:q->textures[slot-1];
+        if (!texture) continue;
         ClipRect mask={.rect=m->clip};
         if (m->flags&32u) {
             if (!clips || (m->flags>>16)>=nc) return false;
@@ -257,7 +333,7 @@ bool aurora_images_draw(const AuroraQuads *q, const ImageInst *images, size_t co
         }
         glUniform4fv(box,1,(const GLfloat *)&mask.rect);
         glUniform4fv(radii,1,(const GLfloat *)&mask.radii);
-        glBindTexture(GL_TEXTURE_2D,q->textures[m->image-1]);
+        glBindTexture(GL_TEXTURE_2D,texture);
         const size_t offsets[]={offsetof(ImageInst,rect),offsetof(ImageInst,uv),offsetof(ImageInst,tint)};
         for (GLuint j=0;j<3;j++)
             glVertexAttribPointer(j,4,j==2?GL_HALF_FLOAT:GL_FLOAT,GL_FALSE,sizeof *m,
@@ -289,6 +365,8 @@ static bool attach(GLuint program, GLenum kind, const char *src) {
 
 void aurora_quads_destroy(AuroraQuads *q) {
     glDeleteTextures(256,q->textures);
+    glDeleteTextures(64,q->external);
+    glDeleteTextures(1,&q->backdrop);
     glDeleteVertexArrays(1,&q->image_vao);
     glDeleteProgram(q->image_program);
     glDeleteVertexArrays(1, &q->canvas_vao);
@@ -334,6 +412,15 @@ bool aurora_quads_init(AuroraQuads *q) {
     glEnableVertexAttribArray(9);
     glVertexAttribIPointer(9, 1, GL_UNSIGNED_INT, sizeof(QuadInst), (const void *)offsetof(QuadInst, kind));
     glVertexAttribDivisor(9, 1);
+    glEnableVertexAttribArray(10);
+    glVertexAttribIPointer(10, 1, GL_UNSIGNED_INT, sizeof(QuadInst), (const void *)offsetof(QuadInst, flags));
+    glVertexAttribDivisor(10, 1);
+    glGenTextures(1,&q->backdrop);
+    glBindTexture(GL_TEXTURE_2D,q->backdrop);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
     glGenBuffers(1, &q->clips);
     glBindBuffer(GL_ARRAY_BUFFER, q->clips);
     for (GLuint i=6; i<=7; ++i) {
@@ -423,13 +510,22 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
     if (!items || count > INT_MAX || count > PTRDIFF_MAX / sizeof *items ||
         !(width_pt > 0 && height_pt > 0 && scale > 0)) return false;
     // Fail the whole batch before drawing if it needs another shader.
+    bool frost=false;
     for (size_t i = 0; i < count; ++i) {
         const QuadInst *item = &items[i];
-        if ((item->kind != 0 && item->kind != 5) || (item->flags & 0x9bu) ||
+        frost |= (item->flags&16u)!=0;
+        if (item->kind > 5 || (item->flags & 0x8au) ||
             ((item->flags & 32u) && (!clips || (item->flags >> 16) >= clip_count))) {
             fprintf(stderr, "unsupported quad %zu: kind=%u flags=%#x\n", i, item->kind, item->flags);
             return false;
         }
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D,q->backdrop);
+    if (frost) {
+        GLint viewport[4];
+        glGetIntegerv(GL_VIEWPORT,viewport);
+        glCopyTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,viewport[0],viewport[1],viewport[2],viewport[3],0);
     }
     glBindBuffer(GL_ARRAY_BUFFER, q->clips);
     glBufferData(GL_ARRAY_BUFFER, count*sizeof(ClipRect), NULL, GL_STREAM_DRAW);
@@ -542,7 +638,7 @@ fail:
 bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
                       const IconRun *icons, size_t icon_count, bool overlay, int band,
                       const uint8_t *bytes, size_t length, const ClipRect *table,
-                      size_t table_len, int width, int height, float scale) {
+                      size_t table_len, int width, int height, float scale, bool light) {
     if (!count && !icon_count) return true;
     if (table_len > 512 || count > 512-table_len || icon_count>512-table_len-count) return false;
     ui_text_begin_frame(t->fonts);
@@ -567,6 +663,8 @@ bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
                     .size_milli=(uint16_t)fminf(65535,pt*16+0.5f),
                     .align=1|UI_RUN_TRIM_CAP|(ic->kind&UI_ICON_CLIP_INDEX)};
         memcpy(tr.rgba,ic->rgba,4);
+        if ((kind==UI_ICON_FILE || kind==UI_ICON_EMOJI || (ic->weight&UI_ICON_MULTICOLOR)) &&
+            !(tr.rgba[0]|tr.rgba[1]|tr.rgba[2])) memset(tr.rgba,light?28:235,3);
         n+=ui_text_shape(t->fonts,&tr,1,glyph?(const uint8_t *)glyph:name,tr.byte_len,false,
                          t->glyphs,n,4096,t->clips,&clips,512,table_len);
     }
