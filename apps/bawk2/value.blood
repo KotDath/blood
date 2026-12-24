@@ -330,15 +330,48 @@ pub fn StrPool.alloc_owned(mut p: StrPool, move b: std.bytes.Bytes) -> StrId fai
     }
 }
 
+/// Returns `true` when a buffer's capacity exceeds `STR_POOL_MAX_REUSE_CAP` and is
+/// disproportionate to `len`, so swapping it into a live `StrPool` slot would pin excess heap.
+@inline
+priv fn str_buffer_is_oversized(cap: u64, len: u64) -> bool {
+    cap > STR_POOL_MAX_REUSE_CAP && (len <= STR_POOL_MAX_REUSE_CAP || len <= cap / 2)
+}
+
+/// Pops a free slot and marks it live (`refs = 1`, `hash = 0`). Requires `p.free_ids.len() > 0`.
+@inline
+priv fn StrPool.claim_free_slot(mut p: StrPool) -> u32 {
+    let slot: u32 = p.free_ids.pop() ?? 0
+    let idx: u64 = slot.to_u64()
+    p.refs[idx] = 1
+    p.hashes[idx] = 0
+    slot
+}
+
 /// Fast non-failing allocation from `free_ids` (or `STR_EMPTY`).
 @inline
 pub fn StrPool.alloc_reuse_fast(mut p: StrPool, bytes: [u8]) -> Option<StrId> {
-    if bytes.len == 0 { return .Some(STR_EMPTY) }
-    if bytes.len > MAX_STR_BYTES || p.free_ids.len() == 0 { return .None }
-    let slot: u32 = p.free_ids.pop() ?? 0u32
+    if bytes.len() == 0 { return .Some(STR_EMPTY) }
+    if bytes.len() > MAX_STR_BYTES || p.free_ids.len() == 0 { return .None }
+    let slot: u32 = p.claim_free_slot()
     let idx: u64 = slot.to_u64()
-    p.bufs[idx].bytes.clear(); p.bufs[idx].bytes.push_bytes(bytes)
-    p.refs[idx] = 1u32; p.hashes[idx] = 0u64
+    p.bufs[idx].bytes.clear()
+    p.bufs[idx].bytes.push_bytes(bytes)
+    .Some(StrId.from_dyn(slot))
+}
+
+/// Fast non-failing, non-growing swap of `buf` into a pooled free slot (or `STR_EMPTY` when empty).
+/// Returns `.None` when `buf` exceeds `MAX_STR_BYTES`, is oversized for its length, or `free_ids`
+/// is empty. On a non-empty `.Some`, `buf` receives the cleared pooled buffer
+/// (`cap <= STR_POOL_MAX_REUSE_CAP`).
+@inline
+pub fn StrPool.alloc_swap_fast(mut p: StrPool, mut buf: std.bytes.Bytes) -> Option<StrId> {
+    let len: u64 = buf.len()
+    if len == 0 { return .Some(STR_EMPTY) }
+    if len > MAX_STR_BYTES || str_buffer_is_oversized(buf.cap(), len) || p.free_ids.len() == 0 {
+        return .None
+    }
+    let slot: u32 = p.claim_free_slot()
+    std.mem.swap(mut p.bufs[slot.to_u64()].bytes, mut buf)
     .Some(StrId.from_dyn(slot))
 }
 

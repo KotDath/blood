@@ -502,7 +502,7 @@ priv enum SubFieldOutcome {
 }
 
 @cold
-priv fn vm_sub_reset_scratch_d(mut vm: Vm) {
+priv fn Vm.reset_scratch_d(mut vm: Vm) {
     vm.scratch_d.clear()
     if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
         let _ = std.mem.replace(mut vm.scratch_d, std.bytes.Bytes.new())
@@ -510,51 +510,22 @@ priv fn vm_sub_reset_scratch_d(mut vm: Vm) {
 }
 
 @cold
-priv fn vm_sub_commit_field_slow(mut vm: Vm, k: u32) -> bool {
+priv fn Vm.commit_sub_field_slow(mut vm: Vm, k: u32) -> bool {
     let ok: bool = try {
         let nid: StrId = vm.str_pool.alloc_bytes(vm.scratch_d.view_of())?
-        let nval: Val = Val.str_val(nid)
-        let res: Result<(), RuntimeError> = try {
-            vm.before_record_clobber(false)?
-            vm_set_field(mut vm, k, nval)?
-            .Ok(())
-        } catch {
-            e => .Err(e),
-        }
-        vm_clear_val_slot(mut vm.str_pool, nval)
-        if res is .Err(e) { fail e }
+        commit_field_owned(mut vm, k, Val.str_val(nid))?
         true
     } catch { e => vm_set_err(mut vm, move e) }
-    vm_sub_reset_scratch_d(mut vm)
+    vm.reset_scratch_d()
     ok
-}
-
-@inline
-priv fn vm_sub_take_scratch_str(mut vm: Vm) -> Option<StrId> {
-    let out_len: u64 = vm.scratch_d.len()
-    if out_len == 0 {
-        if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
-            vm_sub_reset_scratch_d(mut vm)
-        }
-        return .Some(STR_EMPTY)
-    }
-    if out_len > MAX_STR_BYTES || vm.str_pool.free_ids.len() == 0 {
-        return .None
-    }
-    let slot: u32 = vm.str_pool.free_ids.pop() ?? 0u32
-    let idx: u64 = slot.to_u64()
-    std.mem.swap(mut vm.str_pool.bufs[idx].bytes, mut vm.scratch_d)
-    vm.str_pool.refs[idx] = 1u32
-    vm.str_pool.hashes[idx] = 0u64
-    .Some(StrId.from_dyn(slot))
 }
 
 /// Zero-copy `sub`/`gsub` fast path for a constant regex and constant field `$k` (`k > 0`)
 /// when the replacement is `Str`/`Strnum`/`Uninit` and `$k` is unmodified, absent, or a
 /// modified `Str`/`Strnum`/`Uninit`.
 @overflow(wrap)
-priv fn vm_op_sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, repl_v: Val, k: u32) -> SubFieldOutcome {
-    let fidx: u64 = (k - 1u32).to_u64()
+priv fn Vm.sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, repl_v: Val, k: u32) -> SubFieldOutcome {
+    let fidx: u64 = (k - 1).to_u64()
     let rbuf: [u8] = vm.reader.buf.view_of()
     if !vm.rec.split_done && vm.rec.fields.len() <= fidx {
         vm.rec.ensure_field(k, rbuf, mut vm.re_cache, vm.enc)
@@ -577,7 +548,7 @@ priv fn vm_op_sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, r
             let lo: u64 = fr.lo
             let hi: u64 = fr.hi()
             let r0: [u8] = vm_rec0_slice(vm.rec, rbuf)
-            if lo < hi && hi <= r0.len { src_s = r0[lo..hi] }
+            if lo < hi && hi <= r0.len() { src_s = r0[lo..hi] }
         }
     }
     let repl_s: [u8] = if repl_v.is_uninit() { "" } else { val_str_slice(repl_v, vm.str_pool, consts, spans) }
@@ -585,7 +556,7 @@ priv fn vm_op_sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, r
         ere_subst_into(mut vm.re_cache, h, mode, repl_s, src_s, mut vm.scratch_d, MAX_STR_BYTES)?
     } catch {
         e => {
-            vm_sub_reset_scratch_d(mut vm)
+            vm.reset_scratch_d()
             let _ = vm_set_err(mut vm, move e)
             return .Failed
         },
@@ -594,46 +565,49 @@ priv fn vm_op_sub_field(mut vm: Vm, d_abs: u64, h: RegexHandle, mode: SubMode, r
         vm.i_regs[d_abs] = 0
         return .Done
     }
-    if in_bounds && vm_field_clobber_ready(vm) && (vm.ov_mask & 4u8) == 0u8 {
-        if is_mod && vm.scratch_d.len() > 0 {
+    let out_len: u64 = vm.scratch_d.len()
+    if in_bounds && field_clobber_ready(vm) && (vm.ov_mask & 4) == 0
+        && !str_buffer_is_oversized(vm.scratch_d.cap(), out_len)
+    {
+        if is_mod && out_len > 0 {
             let mv: Val = vm.rec.mod_fields[midx]
             if mv.has_str_id() && mv.str_id().is_dyn() {
                 let oid: StrId = mv.str_id()
                 let oidx: u64 = oid.index()
-                if vm.str_pool.refs[oidx] == 1u32 {
+                if vm.str_pool.refs[oidx] == 1 {
                     std.mem.swap(mut vm.str_pool.bufs[oidx].bytes, mut vm.scratch_d)
                     vm.scratch_d.clear()
                     if vm.scratch_d.cap() > STR_POOL_MAX_REUSE_CAP {
-                        vm_sub_reset_scratch_d(mut vm)
+                        vm.reset_scratch_d()
                     }
-                    vm.str_pool.hashes[oidx] = 0u64
-                    vm.rec.mod_fields[midx] = Val.str_val(oid)
-                    vm_mark_rec0_dirty(mut vm.rec)
+                    vm.str_pool.hashes[oidx] = 0
+                    let _ = move_slot(mut vm.rec.mod_fields[midx])
+                    store_field_owned(mut vm, fidx, Val.str_val(oid))
                     vm.i_regs[d_abs] = count.to_i64()
                     return .Done
                 }
             }
         }
-        if vm_sub_take_scratch_str(mut vm) is .Some(nid) {
-            vm_store_field_owned(mut vm, fidx, Val.str_val(nid))
+        if vm.str_pool.alloc_swap_fast(mut vm.scratch_d) is .Some(nid) {
+            store_field_owned(mut vm, fidx, Val.str_val(nid))
             vm.i_regs[d_abs] = count.to_i64()
             return .Done
         }
     }
-    if !vm_sub_commit_field_slow(mut vm, k) { return .Failed }
+    if !vm.commit_sub_field_slow(k) { return .Failed }
     vm.i_regs[d_abs] = count.to_i64()
     .Done
 }
 
 priv fn vm_op_sub_op(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, flags: u8, i_base: u64, v_base: u64, slot_base: u64) -> bool needs { std.sys.Env } {
-    if vm.prog.aux[aux_off] == 0u32 && vm.prog.aux[aux_off + 3] == VM_TGT_FLD_CONST {
+    if vm.prog.aux[aux_off] == 0 && vm.prog.aux[aux_off + 3] == VM_TGT_FLD_CONST {
         let fk: u32 = vm.prog.aux[aux_off + 4]
         let repl_v: Val = vm.v_regs[v_base + vm.prog.aux[aux_off + 2].to_u64()]
-        if (repl_v.has_str_id() || repl_v.is_uninit()) && (fk > 0u32 || (!vm.rec.rec0_dirty && (vm.rec.rec0_val is .None))) {
+        if (repl_v.has_str_id() || repl_v.is_uninit()) && (fk > 0 || (!vm.rec.rec0_dirty && (vm.rec.rec0_val is .None))) {
             let h: RegexHandle = vm.prog.regex_handles[vm.prog.aux[aux_off + 1].to_u64()]
-            let mode: SubMode = if flags == 1u8 { .Gsub } else { .Sub }
-            if fk > 0u32 {
-                return match vm_op_sub_field(mut vm, d_abs, h, mode, repl_v, fk) {
+            let mode: SubMode = if flags == 1 { .Gsub } else { .Sub }
+            if fk > 0 {
+                return match vm.sub_field(d_abs, h, mode, repl_v, fk) {
                     .Done => true,
                     .Failed => false,
                     .Fallback => vm_op_sub_op_slow(mut vm, d_abs, aux_off, arr_kind, flags, i_base, v_base, slot_base),
@@ -680,7 +654,7 @@ priv fn vm_op_sub_op(mut vm: Vm, d_abs: u64, aux_off: u64, arr_kind: u8, flags: 
                 ere_subst_into(mut vm.re_cache, h, mode, repl_s, src_s, mut vm.scratch_d, MAX_STR_BYTES)?
             } catch {
                 e => {
-                    vm_sub_reset_scratch_d(mut vm)
+                    vm.reset_scratch_d()
                     return vm_set_err(mut vm, move e)
                 },
             }

@@ -40,7 +40,7 @@ Binding-power table (lowest to highest): assign `(2,1)` right, ternary `(4,3)` r
 - Bare-identifier call arguments path-compress to the canonical `VarRoot`. Only the frame owning `OwnedArr { id }` recycles `id` to `Vm.array_pool` on return or unwind.
 
 ### `before_record_clobber` & `OutBuf` (`vm/record.blood`, `record.blood`, `streams.blood`)
-- `Vm.before_record_clobber(detach_rec0)` runs before every backing-byte or field mutation (field store/inc, `NF` write, `$0` rebuild, `sub`/`gsub` on `$k`/`$0`, any `getline`, buffer refill/compaction, `nextfile`, opening the next input file, and `CallFn` when callee `EffectMask` sets `EFF_MAY_CLOBBER_REC`).
+- `Vm.before_record_clobber(detach_rec0)` runs before every backing-byte or field mutation (field store/inc, `NF` write, `$0` rebuild, `sub`/`gsub` on `$k`/`$0`, any `getline`, buffer refill/compaction, `nextfile`, opening the next input file, and `CallFn` when callee `EffectMask` sets `EFF_MAY_CLOBBER_REC`). `Vm.before_record_clobber(false)` and the in-bounds constant-field `sub`/`gsub` fast path share `field_clobber_ready` (`vm/record.blood`) to skip the barrier (and `vm_set_field`'s eager regex-`FS` split) when `live_rec_spans == 0`, `streams.stdout.pending_len == 0`, and `rec.saved_fs` is not a regex.
   1. Pins every `RecSpan` across active `v_regs` (O(1) skip when `live_rec_spans == 0`).
   2. Calls `streams.stdout.flush_pending_borrow(reader.buf)`.
   3. If `detach_rec0 && !rec.is_owned`, copies `$0` into `rec.owned_rec`.

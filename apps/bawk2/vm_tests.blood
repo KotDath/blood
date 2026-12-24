@@ -1738,7 +1738,7 @@ priv fn vt_check_chunk_cap(pat: str, repl_len: u64, want_mode: u8, want_cap: u64
     assert cm_mode == want_mode && got_cap == want_cap
 }
 
-priv fn vt_run_mem_chunk(prog_src: [u8], input: [u8]) -> (u8, Vec<u8>, u64, Option<str>) {
+priv fn run_mem_chunk_caps(prog_src: [u8], input: [u8]) -> (u8, Vec<u8>, u64, u64, Option<str>) {
     provide {
         std.sys.MemFs,
         std.sys.Stdio.Capture,
@@ -1746,45 +1746,55 @@ priv fn vt_run_mem_chunk(prog_src: [u8], input: [u8]) -> (u8, Vec<u8>, u64, Opti
         std.sys.Clock.Fixed,
         std.sys.Process.Test,
     } {
-        let src_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prog_src.len)
-        if prog_src.len > 0u64 { src_b.push_bytes(prog_src) }
+        let src_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prog_src.len())
+        if prog_src.len() > 0 { src_b.push_bytes(prog_src) }
         let ast: ProgramAst = try {
-            parse_program_safe(move src_b, false, Encoding.Single, false)?
+            parse_program_safe(move src_b, false, .Single, false)?
         } catch {
-            ParseError { msg, .. } => return (2u8, Vec.new<u8>(), 0u64, .Some(msg)),
+            ParseError { msg, .. } => return (2, Vec.new<u8>(), 0, 0, .Some(msg)),
         }
         let re_cache: RegexCache = RegexCache.new()
         let prog: CompiledProg = try {
-            compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: false, posix_mode: false, enc: Encoding.Single })?
+            compile_and_optimize(move ast, mut re_cache, CompileOpts { safe_mode: false, posix_mode: false, enc: .Single })?
         } catch {
-            CompileError { msg, .. } => return (2u8, Vec.new<u8>(), 0u64, .Some(msg)),
+            CompileError { msg, .. } => return (2, Vec.new<u8>(), 0, 0, .Some(msg)),
         }
-        let vm: Vm = Vm.new(move prog, move re_cache, Encoding.Single, false, false, vt_sip())
-        vm.reader.reset_source(ReaderSource.Mem)
-        if input.len > 0u64 { vm.reader.buf.push_bytes(input) }
+        let vm: Vm = Vm.new(move prog, move re_cache, .Single, false, false, vt_sip())
+        vm.reader.reset_source(.Mem)
+        if input.len() > 0 { vm.reader.buf.push_bytes(input) }
         let res: Result<u8, RuntimeError> = try {
             .Ok(vm.run()?)
         } catch {
             e => .Err(e),
         }
         let scap: u64 = vm_scratch_d_cap(vm)
+        let max_pool: u64 = 0
+        for i in 0..vm.str_pool.bufs.len() {
+            let c: u64 = vm.str_pool.bufs[i].bytes.cap()
+            if c > max_pool { max_pool = c }
+        }
         let bal_ok1: bool = try { vm_verify_str_pool_balanced(vm, false)?; true } catch { RuntimeError { .. } => false }
-        let iters_empty: bool = vm.iters.len() == 0u64
-        let frames_empty: bool = vm.frames.len() == 0u64
+        let iters_empty: bool = vm.iters.len() == 0
+        let frames_empty: bool = vm.frames.len() == 0
         vm_release_all_strings(mut vm)
-        let zeros: Vec<u32> = Vec.filled<u32>(vm.str_pool.refs.len(), 0u32)
+        let zeros: Vec<u32> = Vec.filled(vm.str_pool.refs.len(), 0)
         let bal_ok2: bool = try { assert_str_pool_balanced(vm.str_pool, zeros.view_of(), false)?; true } catch { RuntimeError { .. } => false }
         vm.close()
         let out_vec: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
-        if !bal_ok1 { return (99u8, move out_vec, scap, .Some("str_pool live balance mismatch")) }
-        if !bal_ok2 { return (99u8, move out_vec, scap, .Some("str_pool post-release balance mismatch")) }
-        if !iters_empty { return (99u8, move out_vec, scap, .Some("for-in iterators not unwound")) }
-        if !frames_empty { return (99u8, move out_vec, scap, .Some("call frames not unwound")) }
+        if !bal_ok1 { return (99, move out_vec, scap, max_pool, .Some("str_pool live balance mismatch")) }
+        if !bal_ok2 { return (99, move out_vec, scap, max_pool, .Some("str_pool post-release balance mismatch")) }
+        if !iters_empty { return (99, move out_vec, scap, max_pool, .Some("for-in iterators not unwound")) }
+        if !frames_empty { return (99, move out_vec, scap, max_pool, .Some("call frames not unwound")) }
         match res {
-            .Ok(c) => (c, move out_vec, scap, .None),
-            .Err(RuntimeError { msg, .. }) => (2u8, move out_vec, scap, .Some(msg)),
+            .Ok(c) => (c, move out_vec, scap, max_pool, .None),
+            .Err(RuntimeError { msg, .. }) => (2, move out_vec, scap, max_pool, .Some(msg)),
         }
     }
+}
+
+priv fn vt_run_mem_chunk(prog_src: [u8], input: [u8]) -> (u8, Vec<u8>, u64, Option<str>) {
+    let (c, out, scap, _, err) = run_mem_chunk_caps(prog_src, input)
+    (c, move out, scap, move err)
 }
 
 test "vm: chunk gsub bounds scratch allocation and caps expanding chunks to MAX_STR_BYTES" {
@@ -2243,7 +2253,13 @@ test "vm: nonexistent field comparisons match uninit across fast and slow paths"
     }
 }
 
-test "vm: sub/gsub fast path on constant fields and modified-field print" {
+priv fn run_mem_pool_caps(prog_src: [u8], input: [u8]) -> (u8, str, u64, u64, Option<str>) {
+    let (c, out, scap, max_pool, err) = run_mem_chunk_caps(prog_src, input)
+    let out_str: str = std.text.from_utf8_lossy(out.view_of())
+    (c, out_str, scap, max_pool, move err)
+}
+
+test "constant-field sub/gsub and modified-field print preserve semantics and bound buffers" {
     for (src, inp, want) in [
         (
             "BEGIN { FS = \",\"; OFS = \":\" } { n = gsub(/z/, \"Q\", $$2); print n, $$0, NF }",
@@ -2324,19 +2340,26 @@ test "vm: sub/gsub fast path on constant fields and modified-field print" {
         ("{ $$2 = $$1; print $$2 }", "007 x\n", "007\n"),
     ] {
         let (c, o, e) = vt_run_balanced(src, inp, false, false)
-        assert c == 0u8 && o == want && e is .None
+        assert c == 0
+        assert o == want
+        assert e is .None
     }
 
     let s32: str = "abcdefghijklmnopqrstuvwxyz012345"
     let s40: str = "0123456789abcdefghijklmnopqrstuvwxyzABCD"
-    assert s32.len == 32u64 && s40.len == 40u64
+    assert s32.len() == 32
+    assert s40.len() == 40
     let (c32, o32, e32) = vt_run_balanced("{ $$2 = \"${s32}\"; print $$2 }", "x y z\n", false, false)
-    assert c32 == 0u8 && o32 == "${s32}\n" && e32 is .None
+    assert c32 == 0
+    assert o32 == "${s32}\n"
+    assert e32 is .None
     let (c40, o40, e40) = vt_run_balanced("{ $$2 = \"${s40}\"; print $$2 }", "x y z\n", false, false)
-    assert c40 == 0u8 && o40 == "${s40}\n" && e40 is .None
+    assert c40 == 0
+    assert o40 == "${s40}\n"
+    assert e40 is .None
 
     let big: std.bytes.Bytes = std.bytes.Bytes.new()
-    big.resize(70_000u64, 'a')
+    big.resize(70_000, 'a')
     let inp_a: std.bytes.Bytes = std.bytes.Bytes.new()
     for _ in 0..3 {
         inp_a.push_str("x ")
@@ -2344,24 +2367,75 @@ test "vm: sub/gsub fast path on constant fields and modified-field print" {
         inp_a.push_str(" y\n")
     }
     let prog_a: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); print length($$2) }")
-    let (ca, oa, sca, ea) = vt_run_mem_chunk(prog_a.view_of(), inp_a.view_of())
-    let oa_s: str = std.text.from_utf8_lossy(oa.view_of())
-    assert ca == 0u8 && ea is .None && sca <= STR_POOL_MAX_REUSE_CAP
-    assert oa_s == "70000\n70000\n70000\n"
+    let (ca, oa, sca, _, ea) = run_mem_pool_caps(prog_a.view_of(), inp_a.view_of())
+    assert ca == 0
+    assert ea is .None
+    assert sca <= STR_POOL_MAX_REUSE_CAP
+    assert oa == "70000\n70000\n70000\n"
 
     let inp_b: std.bytes.Bytes = std.bytes.Bytes.new()
     inp_b.push_str("x ")
     inp_b.push_bytes(big.view_of())
     inp_b.push_str(" y\n")
     let prog_b: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); n = sub(/.+/, \"Z\", $$2); print n, $$2 }")
-    let (cb, ob, scb, eb) = vt_run_mem_chunk(prog_b.view_of(), inp_b.view_of())
-    let ob_s: str = std.text.from_utf8_lossy(ob.view_of())
-    assert cb == 0u8 && eb is .None && scb <= STR_POOL_MAX_REUSE_CAP
-    assert ob_s == "1 Z\n"
+    let (cb, ob, scb, pcb, eb) = run_mem_pool_caps(prog_b.view_of(), inp_b.view_of())
+    assert cb == 0
+    assert eb is .None
+    assert scb <= STR_POOL_MAX_REUSE_CAP
+    assert pcb <= STR_POOL_MAX_REUSE_CAP
+    assert ob == "1 Z\n"
 
     let prog_c: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); sub(/.+/, \"\", $$2); print \"[\" $$2 \"]\" }")
-    let (cc, oc, scc, ec) = vt_run_mem_chunk(prog_c.view_of(), inp_b.view_of())
-    let oc_s: str = std.text.from_utf8_lossy(oc.view_of())
-    assert cc == 0u8 && ec is .None && scc <= STR_POOL_MAX_REUSE_CAP
-    assert oc_s == "[]\n"
+    let (cc, oc, scc, pcc, ec) = run_mem_pool_caps(prog_c.view_of(), inp_b.view_of())
+    assert cc == 0
+    assert ec is .None
+    assert scc <= STR_POOL_MAX_REUSE_CAP
+    assert pcc <= STR_POOL_MAX_REUSE_CAP
+    assert oc == "[]\n"
+
+    let inp_s1: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        inp_s1.push_str("x ")
+        inp_s1.push_bytes(big.view_of())
+        inp_s1.push_str(" y\n")
+    }
+    let prog_s1: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); sub(/.+/, \"Z\", $$2); keep[NR] = $$2 } END { print length(keep), keep[1], keep[2] }")
+    let (cs1, os1, scs1, pcs1, es1) = run_mem_pool_caps(prog_s1.view_of(), inp_s1.view_of())
+    assert cs1 == 0
+    assert es1 is .None
+    assert os1 == "2 Z Z\n"
+    assert scs1 <= STR_POOL_MAX_REUSE_CAP
+    assert pcs1 <= STR_POOL_MAX_REUSE_CAP
+
+    let inp_s2: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        inp_s2.push_str("x k:")
+        inp_s2.push_bytes(big.view_of())
+        inp_s2.push_str(" y\n")
+    }
+    let prog_s2: std.bytes.Bytes = vt_bytes("{ t = $$1 \"x\"; sub(/:.*/, \"\", $$2); keep[NR] = $$2 } END { print length(keep), keep[1], keep[2], keep[3] }")
+    let (cs2, os2, scs2, pcs2, es2) = run_mem_pool_caps(prog_s2.view_of(), inp_s2.view_of())
+    assert cs2 == 0
+    assert es2 is .None
+    assert os2 == "3 k k k\n"
+    assert scs2 <= STR_POOL_MAX_REUSE_CAP
+    assert pcs2 <= STR_POOL_MAX_REUSE_CAP
+
+    let big_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    big_b.resize(130_000, 'b')
+    let inp_s3: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        inp_s3.push_str("x ")
+        inp_s3.push_bytes(big.view_of())
+        inp_s3.push_str(":")
+        inp_s3.push_bytes(big_b.view_of())
+        inp_s3.push_str(" y\n")
+    }
+    let prog_s3: std.bytes.Bytes = vt_bytes("{ t = $$1 \"x\"; sub(/:.*/, \"\", $$2); keep[NR] = $$2 } END { print length(keep[1]), length(keep[2]) }")
+    let (cs3, os3, scs3, pcs3, es3) = run_mem_pool_caps(prog_s3.view_of(), inp_s3.view_of())
+    assert cs3 == 0
+    assert es3 is .None
+    assert os3 == "70000 70000\n"
+    assert scs3 <= STR_POOL_MAX_REUSE_CAP
+    assert pcs3 < 150_000
 }

@@ -1426,7 +1426,7 @@ priv fn ere_subst_regex_slow(
         }
         if count == 0 {
             if !plain_checked {
-                plain = ere_repl_is_plain(repl)
+                plain = replacement_is_plain(repl)
                 plain_checked = true
             }
             out.clear(); sub_reserve_capped(mut out, src.len, 0u64, max_bytes)
@@ -1755,8 +1755,8 @@ pub fn ere_gsub_chunk_into(
 
 @inline
 @overflow(wrap)
-priv fn ere_repl_is_plain(repl: [u8]) -> bool {
-    let n: u64 = repl.len
+priv fn replacement_is_plain(repl: [u8]) -> bool {
+    let n: u64 = repl.len()
     if n <= 8 {
         let i: u64 = 0
         while i < n {
@@ -1775,9 +1775,9 @@ priv fn ere_subst_lit_nonexpand(
     repl: [u8], is_sub: bool, mut out: std.bytes.Bytes,
 ) -> u64 {
     out.clear()
-    if repl.len == ns.len {
-        let n: u64 = src.len
-        let m: u64 = ns.len
+    if repl.len() == ns.len() {
+        let n: u64 = src.len()
+        let m: u64 = ns.len()
         out.push_bytes(src)
         let dst: [u8] = out.slice_mut(0, n)
         ere_patch_eq_repl(mut dst, first, repl, m)
@@ -1829,7 +1829,7 @@ pub fn ere_subst_into(
         let ns: [u8] = needle.view_of()
         if ns.len > 0 {
             let .Some(first) = find_bytes_from_pair(src, 0, ns, p0, p1, b0, b1) else { return 0 }
-            plain = ere_repl_is_plain(repl)
+            plain = replacement_is_plain(repl)
             plain_checked = true
             if plain {
                 if repl.len <= ns.len && src.len <= max_bytes {
