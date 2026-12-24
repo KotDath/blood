@@ -1,1 +1,1 @@
-{"id":"ru.kotdath.bloodfiles","title":"Blood Files","version":"0.1","release":7,"caps":["Fs","Env"],"swipe":true}
+{"id":"ru.kotdath.bloodfiles","title":"Blood Files","version":"0.1","release":9,"caps":["Fs","Env"],"permissions":["Documents","Downloads"],"swipe":true}

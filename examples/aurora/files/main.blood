@@ -1,8 +1,10 @@
 namespace ui.aurora
 
-priv enum Msg { Open, Cancel, Folder, Up, Prev, Next, Pick { rev: u64, index: u64 }, System { mode: u64 }, Poll, Share, Effects, Haptic }
+priv enum Msg { Open, Documents, Downloads, Cancel, Folder, Up, Prev, Next, Pick { rev: u64, index: u64 }, System { mode: u64 }, Poll, Share, Effects, Haptic }
 priv struct App {
     picker: Picker
+    home: str
+    mode: u64 = 3
     selected: str = ""
     showing: bool = false
     waiting: bool = false
@@ -26,14 +28,23 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
             v.text_box("wait", "Waiting for system dialog", .Fill, .Fixed(48.0), text)
             button(mut v, "cancel", "Cancel", .Cancel)
         } else if s.showing {
+            if s.mode != 3 {
+                v.text_box("source", "Blood Files · system picker unavailable", .Fill, .Fixed(32.0), text)
+                v.row("roots", row) { v =>
+                    button(mut v, "documents", "Documents", .Documents)
+                    button(mut v, "downloads", "Downloads", .Downloads)
+                }
+            }
             v.text_box("dir", p.dir, .Fill, .Fixed(48.0), text)
             v.row("actions", row) { v =>
                 if p.parents.len() > 0 { button(mut v, "up", "Up", .Up) }
-                button(mut v, "here", "Use folder", .Folder)
+                if s.mode != 0 && p.error.len == 0 {
+                    button(mut v, "here", if s.mode == 2 { "Save here" } else { "Use folder" }, .Folder)
+                }
                 button(mut v, "cancel", "Cancel", .Cancel)
             }
             if p.error.len > 0 { v.text_box("error", p.error, .Fill, .Fixed(30.0), text) }
-            else if p.entries.len() == 0 { v.text_box("empty", "Empty folder", .Fill, .Fixed(30.0), text) }
+            else if p.entries.len() == 0 { v.text_box("empty", if p.folders_only { "No subfolders" } else { "Empty folder" }, .Fill, .Fixed(30.0), text) }
             if p.entries.len() > 50 {
                 v.row("pages", row) { v =>
                     if p.page > 0 { button(mut v, "prev", "Previous", .Prev) }
@@ -63,6 +74,8 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
                     button(mut v, "open", "Browse app files", .Open)
                     if s.selected.ends_with(".txt") {
                         button(mut v, "share", "Share text file", .Share)
+                    } else {
+                        button(mut v, "sample", "Share sample text", .Share)
                     }
                     button(mut v, "effects", if s.effects { "Restore opaque window" } else { "Rounded translucent window" }, .Effects)
                     button(mut v, "haptic", "Test vibration", .Haptic)
@@ -74,29 +87,32 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
 }
 
 priv fn share_text(path: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
-    if !path.ends_with(".txt") { return false }
+    let name = std.bytes.Bytes.with_capacity(12)
+    name.push_str("Document.txt")
+    if !path.ends_with(".txt") {
+        let sample = std.bytes.Bytes.with_capacity(32)
+        sample.push_str("Hello from Blood Files!")
+        return ui.WindowHost.aurora_share(name.view_of(), sample.view_of()) == 1
+    }
     let data = try { std.sys.Fs.read_regular_bounded_nofollow(path, 1048576)? } catch {
         std.sys.IoError { .. } => return false
     }
-    let name = std.bytes.Bytes.with_capacity(12)
-    name.push_str("Document.txt")
     ui.WindowHost.aurora_share(name.view_of(), data.view_of()) == 1
 }
 
 priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, ui.WindowHost } {
     match msg {
-        .Open => { refresh(mut s.picker); s.showing = true; s.status = "" }
+        .Open => { s.mode = 3; browse(mut s, ".local/share/ru.kotdath/bloodfiles") }
+        .Documents => browse(mut s, "Documents")
+        .Downloads => browse(mut s, "Downloads")
         .System { mode } => {
             let buf: [u8; 1] = [0u8]
             if ui.WindowHost.aurora_dialog(mode, mut buf) == -2 {
                 s.waiting = true
                 cmds.after(std.time.millis(100), .Poll)
-            } else if mode == 2 {
-                s.status = "System save dialog unavailable"
             } else {
-                refresh(mut s.picker)
-                s.picker.error = "System picker unavailable. App files:"
-                s.showing = true
+                s.mode = mode
+                browse(mut s, "Documents")
             }
         }
         .Poll => {
@@ -134,7 +150,11 @@ priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
             s.showing = false
             s.status = ""
         }
-        .Folder => { s.selected = s.picker.dir.clone(); s.showing = false; s.status = "" }
+        .Folder => {
+            s.selected = s.picker.dir.clone()
+            s.showing = false
+            s.status = if s.mode == 2 { "Save folder selected. No file written." } else { "Folder selected" }
+        }
         .Up => up(mut s.picker)
         .Prev => { if s.picker.page >= 50 { s.picker.page -= 50 } }
         .Next => { if s.picker.page + 50 < s.picker.entries.len() { s.picker.page += 50 } }
@@ -145,11 +165,20 @@ priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     cmds
 }
 
+priv fn browse(mut s: App, root: str) needs { std.sys.Fs } {
+    s.picker.dir = "${s.home}/${root}"
+    s.picker.parents = []
+    s.picker.folders_only = s.mode == 1 || s.mode == 2
+    refresh(mut s.picker)
+    s.showing = true
+    s.status = ""
+}
+
 pub fn run(width: f32, height: f32) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? ""
     if home.len == 0 { return 1 }
     let picker = Picker { dir: "${home}/.local/share/ru.kotdath/bloodfiles" }
     try { std.sys.Fs.make_dir_all("${picker.dir}/Notes")? } catch { std.sys.IoError { .. } => return 1 }
     refresh(mut picker)
-    ui.run("Blood Files", width, height, App { picker: move picker }, draw, update)
+    ui.run("Blood Files", width, height, App { picker: move picker, home: move home }, draw, update)
 }

@@ -8,4 +8,4 @@ X-Nemo-Application-Type=generic
 [X-Application]
 OrganizationName=@org@
 ApplicationName=@name@
-Permissions=
+Permissions=@permissions@

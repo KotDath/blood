@@ -66,8 +66,11 @@ Edit `app.json` (three-part lowercase ID, ASCII title, version, release),
 required `Fs`, `Env`, `Clock` capabilities in `caps`. Set `swipe` to true
 for inertial scrolling on lists and two-finger UI zoom (75–160%).
 This delays taps until release and takes over vertical drags after eight
-points. Leave it off for custom drag controls. The RPM template assumes MIT-licensed application code and
-empty Aurora permissions; review these before distributing your own app.
+points. Leave it off for custom drag controls. The RPM template assumes
+MIT-licensed application code. Aurora sandbox permissions default to empty.
+Set `permissions` in `app.json` to an array of Aurora permission names
+when needed. The driver joins names with semicolons in the desktop
+entry. Blood capabilities such as `Fs` do not grant Aurora permissions.
 
 On devices with known cutouts, set `insets` in `app.json`, e.g.
 `"insets":[48,0,20,0]`. These are top, right, bottom and left physical
@@ -396,11 +399,19 @@ policy determines whether those requests take effect. Lowering a surface
 does not guarantee it becomes hidden.
 
 The 5.2.1.200 emulator exposes neither an AT-SPI bus nor an XDG desktop
-FileChooser portal. The Documents portal alone cannot show a picker.
+FileChooser portal. On KVADRA_T (5.2.2.454) the desktop portal also
+returns `ServiceUnknown` outside the sandbox. The Documents portal alone
+cannot show a picker. Directory permissions only change filesystem access.
 `examples/aurora/files` demonstrates an in-app Blood picker for files and
-directories. The example creates `Notes` under its private data directory.
+directories. It requests `"permissions":["Documents","Downloads"]` to
+let users browse those two directories when FileChooser is unavailable.
+**Choose folder** and **Choose save location** list directories only.
+**Save here** selects the destination directory without writing a file.
+**Browse app files** opens private storage, where the example creates `Notes`.
 It lists 50 entries per page and skips hidden entries, links and special
-files. It grants no permissions. The root limits UI navigation only;
+files. The regular SDK validator rejects `Sharing` as a desktop permission,
+so the example omits that permission. Use **Share sample text** to test the
+sheet without selecting a file. The root limits UI navigation only;
 use the OS sandbox to enforce access and handle errors when opening a
 selected path, which can change after enumeration.
 Aurora's documented [Pickers](https://developer.auroraos.ru/doc/5.2.0/software_development/reference/interface_and_interaction/pickers)

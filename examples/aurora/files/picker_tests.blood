@@ -2,6 +2,8 @@ namespace ui.aurora
 test "picker omits hidden, non-regular and ambiguous entries" {
     assert selectable(std.sys.DirEntry { name: "Отчёт.txt", kind: .File })
     assert selectable(std.sys.DirEntry { name: "Folder", kind: .Dir })
+    assert selectable(std.sys.DirEntry { name: "Folder", kind: .Dir }, true)
+    assert !selectable(std.sys.DirEntry { name: "Report.txt", kind: .File }, true)
     for name in ["", ".", "..", ".env", "a/b", "a\nb"] {
         assert !selectable(std.sys.DirEntry { name: name.clone(), kind: .File })
     }

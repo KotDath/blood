@@ -9,12 +9,13 @@ priv struct Picker {
     error: str = ""
     page: u64 = 0
     revision: u64 = 0
+    folders_only: bool = false
 }
 
-priv fn selectable(e: std.sys.DirEntry) -> bool {
+priv fn selectable(e: std.sys.DirEntry, folders_only: bool = false) -> bool {
     !e.hidden && e.name.len > 0 && !e.name.starts_with(".") &&
         !e.name.contains("/") && !e.name.contains("\n") && !e.name.contains("\r") &&
-        (e.kind is .Dir || e.kind is .File)
+        (e.kind is .Dir || (!folders_only && e.kind is .File))
 }
 
 priv fn refresh(mut p: Picker) needs { std.sys.Fs } {
@@ -25,7 +26,9 @@ priv fn refresh(mut p: Picker) needs { std.sys.Fs } {
     let rows = try { std.sys.Fs.list(p.dir)? } catch {
         std.sys.IoError { .. } => { p.error = "Cannot list this folder"; return }
     }
-    for row in rows { if selectable(row) { p.entries.push(row.clone()) } }
+    for row in rows {
+        if selectable(row, p.folders_only) { p.entries.push(row.clone()) }
+    }
 }
 
 priv fn up(mut p: Picker) needs { std.sys.Fs } {
