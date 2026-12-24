@@ -723,7 +723,7 @@ priv fn rec_mask32(rec: [u8], at: u64, sep: u8) -> u64 {
 }
 
 /// Bitmask of `sep` in `rec[scan_from..n]` via one overlapping 32-byte load.
-/// Requires `n >= 32`, `scan_from < n`, and `n - scan_from < 32`.
+/// Requires `n >= 32`, `n <= rec.len()`, `scan_from < n`, and `n - scan_from < 32`.
 @inline(always)
 @overflow(wrap)
 priv fn rec_tail_mask32(rec: [u8], scan_from: u64, n: u64, sep: u8) -> u64 {

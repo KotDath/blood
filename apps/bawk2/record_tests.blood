@@ -1236,11 +1236,11 @@ test "find_nth_field_ws and find_bytes_from_pair SIMD boundaries" {
     assert find_bytes_from_pair(hs[0..10], 11, "u", 0, 0, 'u', 'u') is .None
 }
 
-priv fn rt_ref_fields_into(src: [u8], sep: u8, sep2: u8, mut out: Vec<FieldRef>) {
+priv fn scalar_fields_into(src: [u8], sep: u8, sep2: u8, mut out: Vec<FieldRef>) {
     out.clear()
-    let n: u64 = src.len
+    let n: u64 = src.len()
     if n == 0 { return }
-    let cur: u64 = 0u64
+    let cur: u64 = 0
     for i in 0..n {
         let b: u8 = src[i]
         if b == sep || b == sep2 {
@@ -1251,15 +1251,14 @@ priv fn rt_ref_fields_into(src: [u8], sep: u8, sep2: u8, mut out: Vec<FieldRef>)
     out.push(FieldRef.span(cur, n))
 }
 
-test "SingleByte, ParagraphByte, and find_nth_field_byte SIMD window and tail boundaries" {
+test "single-byte and paragraph splits match scalar fields across SIMD boundaries" {
     let pool: StrPool = StrPool.new()
     let re_cache: RegexCache = RegexCache.new()
     let rec: RecordState = RecordState.new()
     let expected: Vec<FieldRef> = []
 
     let lens: [u64] = [0, 1, 15, 31, 32, 33, 47, 63, 64, 65, 95, 96, 97, 127, 128, 129, 160]
-    for li in 0..lens.len {
-        let n: u64 = lens[li]
+    for n in lens {
         for layout in 0..7 {
             let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
             let tail_sep: u64 = if n >= 64 { 63 } else if n >= 32 { 31 } else { 0 }
@@ -1278,7 +1277,7 @@ test "SingleByte, ParagraphByte, and find_nth_field_byte SIMD window and tail bo
                 b.push_byte(ch)
             }
             let data: [u8] = b.view_of()
-            rt_ref_fields_into(data, ',', ',', mut expected)
+            scalar_fields_into(data, ',', ',', mut expected)
 
             accept_borrowed_record_fast(mut rec, mut pool, 0, n, .SingleByte { sep: ',' })
             rec.ensure_field(std.u32.MAX, data, mut re_cache, .Single)
@@ -1312,15 +1311,11 @@ test "SingleByte, ParagraphByte, and find_nth_field_byte SIMD window and tail bo
                 }
             }
             assert find_nth_field_byte(data, ',', kmax + 7) == (0, 0)
-            if n == 0 {
-                assert rec.split_done && rec.fields.len() == 0
-            }
         }
     }
 
     let p_lens: [u64] = [0, 1, 31, 32, 63, 64, 65, 96, 128, 129]
-    for li in 0..p_lens.len {
-        let n: u64 = p_lens[li]
+    for n in p_lens {
         for layout in 0..3 {
             let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
             for i in 0..n {
@@ -1335,14 +1330,14 @@ test "SingleByte, ParagraphByte, and find_nth_field_byte SIMD window and tail bo
                 b.push_byte(ch)
             }
             let data: [u8] = b.view_of()
-            rt_ref_fields_into(data, ',', '\n', mut expected)
+            scalar_fields_into(data, ',', '\n', mut expected)
 
             accept_borrowed_record_fast(mut rec, mut pool, 0, n, .ParagraphByte { sep: ',' })
             if layout == 0 && (n == 64 || n == 65) {
                 rec.detach_rec0(data)
                 assert rec.is_owned
             }
-            rec.ensure_field(std.u32.MAX, data, mut re_cache, .Single)
+            rec.ensure_field(std.u32.MAX, if rec.is_owned { "" } else { data }, mut re_cache, .Single)
             assert rec.split_done
             assert rec.fields.len() == expected.len()
             for j in 0..expected.len() { assert rec.fields[j] == expected[j] }
