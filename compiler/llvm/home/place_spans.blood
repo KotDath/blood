@@ -301,8 +301,18 @@ priv fn pure_reads_only(m: BirModule, mut memo: AbiMemo, c: FnCtx, regs: Vec<Reg
         }
         let ok = match c.f.blocks[b].insts[j].op {
             BirOp.Const { dst, .. } => c.f.blocks[b].insts[j].ownership is Option.None && !writes_shared_dest(regs, dst)
-            BirOp.LoadPlace { dst, .. } => (c.f.blocks[b].insts[j].ownership is Option.None || c.f.blocks[b].insts[j].ownership is Option.Some { value: OwnershipOp.Read { .. } })
-                && !writes_shared_dest(regs, dst)
+            .LoadPlace { dst, .. } => {
+                // A non-owning `Copy` load passes `retain = false` to `push_place_load` (no
+                // retain, allocation, or slot write); fail closed on unknown types and mismatched
+                // ownership destinations.
+                let ok_own = match c.f.blocks[b].insts[j].ownership {
+                    .None | .Some(.Read) => true
+                    .Some(.Copy { dst: copy_dst, .. }) => copy_dst == dst && dst.to_u64() < nr
+                        && !owns_buf_or_unknown(m, body_reg_ty(c, dst), mut memo)
+                    _ => false
+                }
+                ok_own && !writes_shared_dest(regs, dst)
+            }
             BirOp.ExtractField { dst, base_ty, .. } => c.f.blocks[b].insts[j].ownership is Option.None
                 && dst.to_u64() < nr && base_ty.to_u64() < m.types.len()
                 && !owns_buf(m, base_ty, mut memo) && !owns_buf(m, body_reg_ty(c, dst), mut memo)
