@@ -9,6 +9,9 @@ test "cli_parse: Aurora invokes the host package driver and deploys only on run"
     assert b.cmd is Command.Run { target_entry, args, target, .. } &&
         target_entry == "aurora.main" && target == "" && args.len() == 1u64 && args[0u64] == "examples/aurora/hello"
     let r = pa(["run", "--target", "aurora", "app", "--", "--device", "tablet"])?
+    let arm = pa(["build", "--target", "aurora", "app", "--", "--arch", "aarch64"])?
+    assert arm.cmd is Command.Run { args, .. } && args.len() == 3u64 && args[1u64] == "--arch" && args[2u64] == "aarch64"
+    assert try { let _ = pa(["build","--target=aurora","app","extra"])?; false } catch { _ => true }
     assert r.cmd is Command.Run { args, .. } && args.len() == 4u64 && args[1u64] == "--run" && args[3u64] == "tablet"
     assert try { let _ = pa(["build","--target=aurora"])?; false } catch { _ => true }
     assert try { let _ = pa(["run","--target=aurora","--symbols","app"])?; false } catch { _ => true }

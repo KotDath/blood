@@ -1659,7 +1659,6 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
     // `--store-branch` sets the store branch for every verb that uses one; `pkg` rejects it
     // (`accepts_store_branch: false`) while `pkg add` keeps its own post-verb `--branch`.
     if split.values.lookup("--store-branch") is Option.Some(b) { branch = b; branch_explicit = true }
-    let cmd = parse_verb_operands(spec.kind, verb_word, split)?
     // Aurora packages use the checkout's host-side SDK driver. Never pass the
     // package target to LLVM or try to execute the ARM binary on the host.
     if (spec.kind is CommandVerb.Build || spec.kind is CommandVerb.Run) &&
@@ -1675,13 +1674,12 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
             fail CliError.BadOperand { verb: verb_word.clone(), arg: "--target", want: "an Aurora app directory containing app.json" }
         }
         let driver: Vec<str> = [split.positionals[0u64].clone()]
-        if spec.kind is CommandVerb.Run {
-            driver.push("--run")
-            for i in 1u64..split.positionals.len() { driver.push(split.positionals[i].clone()) }
-        }
+        if spec.kind is CommandVerb.Run { driver.push("--run") }
+        for i in 1u64..split.positionals.len() { driver.push(split.positionals[i].clone()) }
         return CliInvocation { db, branch, format, color, profile, errors, frozen, db_explicit, branch_explicit,
             cmd: Command.Run { target_entry: "aurora.main", args: driver }, verb: "run", argv: args.clone() }
     }
+    let cmd = parse_verb_operands(spec.kind, verb_word, split)?
     if !spec.supports_json && format is blood.diag.RenderFormat.Json {
         let jflag: str = if saw_json_flag { "--json" } else { "--format" }
         let reason: str = match spec.kind {
