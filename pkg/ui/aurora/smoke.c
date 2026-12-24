@@ -10,6 +10,9 @@
 #ifdef AURORA_APP
 #include "input.h"
 #include "wake.h"
+#include <poll.h>
+#include <png.h>
+#include <unistd.h>
 #include "../ui_ime.h"
 #include "clipboard.h"
 #ifdef AURORA_NGF
@@ -38,6 +41,9 @@ typedef struct {
     int width, height;
 #ifdef AURORA_APP
     AuroraInput input;
+    uint64_t handle;
+    EGLSurface target;
+    bool secondary;
     struct wl_output *output;
     int output_transform;
     AuroraClipboard clipboard;
@@ -47,7 +53,7 @@ typedef struct {
     bool responsive;
     float requested_width, requested_height;
     bool hidden, light;
-    bool showcase, offscreen, readback;
+    bool showcase, offscreen, readback, captured;
     bool counter, motion, started, moved, settled;
     GLuint fbo, color;
     int frame_width, frame_height;
@@ -83,7 +89,7 @@ static void global(void *data, struct wl_registry *reg, uint32_t id,
     }
     if (!w->scripted && !strcmp(name, "wl_seat") && !w->input.seat)
         input_bind(&w->input, reg, id, version);
-    if (!w->scripted && !strcmp(name, "wl_data_device_manager") && !w->clipboard.manager)
+    if (!w->secondary && !w->scripted && !strcmp(name, "wl_data_device_manager") && !w->clipboard.manager)
         w->clipboard.manager = wl_registry_bind(reg,id,&wl_data_device_manager_interface,1);
     if (!w->scripted && !strcmp(name, "zwp_text_input_manager_v2") && !w->input.manager)
         w->input.manager = wl_registry_bind(reg, id, &zwp_text_input_manager_v2_interface, 1);
@@ -206,7 +212,7 @@ static void close_requested(void *data, struct qt_extended_surface *surface) {
 static bool open_window(Window *w) {
     static const struct wl_registry_listener globals = {global, removed};
     static const struct wl_shell_surface_listener events = {ping, configure, popup_done};
-    w->display = wl_display_connect(NULL);
+    if (!w->display) w->display = wl_display_connect(NULL);
     if (!w->display) return false;
     w->registry = wl_display_get_registry(w->display);
     if (!w->registry || wl_registry_add_listener(w->registry, &globals, w) < 0 ||
@@ -255,13 +261,133 @@ static void close_window(Window *w) {
     if (w->shell) wl_shell_destroy(w->shell);
     if (w->compositor) wl_compositor_destroy(w->compositor);
     if (w->registry) wl_registry_destroy(w->registry);
+#ifdef AURORA_APP
+    if (w->secondary) return;
+#endif
     if (w->display) wl_display_disconnect(w->display);
 }
 
 #ifdef AURORA_APP
 extern uint8_t AURORA_ENTRY(float width, float height);
 static _Thread_local Window *active;
-static bool live_host(uint64_t h);
+static _Thread_local Window *windows[AURORA_WINDOWS];
+static _Thread_local EGLConfig window_config;
+static _Thread_local uint64_t generation;
+static _Thread_local unsigned opened;
+
+void blood_ui_wait(uint64_t ms) {
+    if (!windows[0]) return;
+    struct wl_display *d=windows[0]->display;
+    struct pollfd fds[AURORA_WINDOWS+1]={{.fd=d?wl_display_get_fd(d):-1,.events=POLLIN}};
+    unsigned n=1;
+    uint64_t now=input_now(),end=now+(ms>2000?2000:ms)*1000000;
+    if (d && wl_display_dispatch_pending(d)<0) return;
+    for (unsigned i=0;i<AURORA_WINDOWS;i++) {
+        Window *w=windows[i];
+        if (!w || !w->opened) continue;
+        AuroraInput *in=&w->input;
+        if (in->length || in->failed) return;
+        if (in->repeat_at && in->repeat_at<end) end=in->repeat_at;
+        if (in->coast_ns && in->coast_ns<end) end=in->coast_ns;
+        fds[n++]=(struct pollfd){.fd=in->wake_fd,.events=POLLIN};
+    }
+    if (d && wl_display_prepare_read(d)<0) return;
+    if (d && wl_display_flush(d)<0) fds[0].events|=POLLOUT;
+    int ready=poll(fds,n,end>now?(int)((end-now+999999)/1000000):0);
+    if (d) {
+        if (ready>0 && (fds[0].revents&POLLIN)) {
+            if (!wl_display_read_events(d)) wl_display_dispatch_pending(d);
+        } else wl_display_cancel_read(d);
+    }
+}
+
+// Each window has its own EGL surface and resources on the UI thread's context.
+static bool select_window(Window *w) {
+    if (active!=w && !eglMakeCurrent(eglGetCurrentDisplay(),w->target,w->target,eglGetCurrentContext()))
+        return false;
+    active=w;
+    return true;
+}
+
+static bool live_host(uint64_t h) {
+    if (!h) return false;
+    for (unsigned i=0;i<AURORA_WINDOWS;i++) {
+        Window *w=windows[i];
+        if (w && w->opened && w->handle==h) return select_window(w);
+    }
+    return false;
+}
+
+static void release_graphics(Window *w) {
+    if (w->fbo) glDeleteFramebuffers(1,&w->fbo);
+    if (w->color) glDeleteRenderbuffers(1,&w->color);
+    w->fbo=w->color=0;
+    w->captured=false;
+    if (w->text) aurora_text_destroy(w->text);
+    w->text=NULL;
+    if (w->renderer) aurora_quads_destroy(w->renderer);
+}
+
+static bool init_graphics(Window *w) {
+    if (!w->renderer || !aurora_quads_init(w->renderer)) return false;
+#ifdef AURORA_MATERIALS
+    static const uint8_t src[]={
+#include "materials.inc"
+    };
+    if (!aurora_reload(w->renderer,src,sizeof src)) return false;
+#endif
+    w->text=aurora_text_init(w->renderer);
+    return w->text!=NULL;
+}
+
+static void release_secondary(Window *w) {
+    if (!w) return;
+    wake_close(w->handle);
+    release_graphics(w);
+    free(w->renderer);
+    if (active==w && !select_window(windows[0])) {
+        windows[0]->failed=true;
+        active=NULL;
+    }
+    if (w->target) eglDestroySurface(eglGetCurrentDisplay(),w->target);
+    close_window(w);
+    free(w);
+}
+
+static Window *new_secondary(Window *root) {
+    Window *w=calloc(1,sizeof *w);
+    if (!w) return NULL;
+    w->secondary=true;
+    w->width=root->input.surface_w?root->input.surface_w:root->width;
+    w->height=root->input.surface_h?root->input.surface_h:root->height;
+    w->display=root->display;
+    w->scripted=root->scripted;
+    w->input=(AuroraInput){.owner=w,.viewport=resize_scene,.scale=2,.zoom=1};
+#ifdef AURORA_NGF
+    w->feedback=root->feedback;
+#endif
+    EGLDisplay d=eglGetCurrentDisplay();
+    if (root->display) {
+        if (!open_window(w)) goto fail;
+        EGLint colorspace=0;
+        if (eglQuerySurface(d,root->target,EGL_GL_COLORSPACE_KHR,&colorspace) && colorspace==EGL_GL_COLORSPACE_SRGB_KHR) {
+            const EGLint attr[]={EGL_GL_COLORSPACE_KHR,EGL_GL_COLORSPACE_SRGB_KHR,EGL_NONE};
+            w->target=eglCreateWindowSurface(d,window_config,(EGLNativeWindowType)w->window,attr);
+        }
+        if (!w->target) w->target=eglCreateWindowSurface(d,window_config,(EGLNativeWindowType)w->window,NULL);
+    } else {
+        const EGLint size[]={EGL_WIDTH,w->width,EGL_HEIGHT,w->height,EGL_NONE};
+        w->target=eglCreatePbufferSurface(d,window_config,size);
+    }
+    if (!w->target || !select_window(w)) goto fail;
+    w->renderer=calloc(1,sizeof *w->renderer);
+    if (!init_graphics(w)) goto fail;
+    resize_scene(w);
+    return w;
+fail:
+    release_secondary(w);
+    return NULL;
+}
 static const char sample[] = "Привет";
 
 uint64_t blood_ui_capabilities(void) {
@@ -283,19 +409,19 @@ uint64_t blood_ui_shader_reload_status(uint64_t h,uint8_t *out,uint64_t cap) {
 }
 uint64_t blood_ui_upload_external_pixels(uint64_t host,uint64_t slot,const uint8_t *p,uint64_t len,
                                         uint64_t width,uint64_t height,uint64_t stride,uint64_t order) {
-    if (!host) return 0;
-    return aurora_external(((Window *)(uintptr_t)host)->renderer,slot,p,len,width,height,stride,order);
+    if (!live_host(host)) return 0;
+    return aurora_external(active->renderer,slot,p,len,width,height,stride,order);
 }
 uint64_t blood_ui_clear_external_texture(uint64_t host,uint64_t slot) {
-    if (!host || !slot || slot>UI_MAX_EXTERNAL) return 0;
-    GLuint *texture=&((Window *)(uintptr_t)host)->renderer->external[slot-1];
+    if (!live_host(host) || !slot || slot>UI_MAX_EXTERNAL) return 0;
+    GLuint *texture=&active->renderer->external[slot-1];
     glDeleteTextures(1,texture);
     *texture=0;
     return 1;
 }
 uint64_t blood_ui_font(uint64_t host,uint64_t face,const uint8_t *spec,uint64_t size,uint64_t weight) {
-    if (!host || face>=UI_FACE_SLOTS || weight>UINT32_MAX) return 0;
-    return ui_text_register_face(aurora_fonts(((Window *)(uintptr_t)host)->text),face,spec,size,weight);
+    if (!live_host(host) || face>=UI_FACE_SLOTS || weight>UINT32_MAX) return 0;
+    return ui_text_register_face(aurora_fonts(active->text),face,spec,size,weight);
 }
 uint64_t blood_ui_haptic(uint64_t h,uint64_t k) {
 #ifdef AURORA_NGF
@@ -327,8 +453,9 @@ static bool begin_offscreen(Window *w,int width,int height) {
 }
 
 uint64_t blood_ui_read_pixels(uint64_t host,uint8_t *dst,uint64_t len) {
-    Window *w=(Window *)(uintptr_t)host;
-    if (!w || !w->fbo) return 0;
+    if (!live_host(host)) return 0;
+    Window *w=active;
+    if (!w->fbo || !w->captured) return 0;
     size_t width=w->frame_width,height=w->frame_height,bytes=width*height*4;
     if (!len) return ((uint64_t)width<<32)|height;
     if (!dst || len<bytes) return 0;
@@ -351,25 +478,40 @@ uint64_t blood_ui_read_pixels(uint64_t host,uint8_t *dst,uint64_t len) {
     w->readback=true;
     return bytes;
 }
+
+// Only an offscreen render has defined pixels after eglSwapBuffers.
+uint64_t blood_ui_screenshot(uint64_t h,const uint8_t *path,uint64_t len) {
+    if (!path || !len || len>=4096 || memchr(path,0,len)) return 0;
+    uint64_t size=blood_ui_read_pixels(h,NULL,0);
+    if (!size) return 0;
+    png_image image={.version=PNG_IMAGE_VERSION,.width=size>>32,.height=(uint32_t)size,
+                     .format=PNG_FORMAT_BGRA};
+    size_t bytes=PNG_IMAGE_SIZE(image);
+    uint8_t *pixels=malloc(bytes);
+    char name[4096];
+    memcpy(name,path,len);
+    name[len]=0;
+    bool ok=pixels && blood_ui_read_pixels(h,pixels,bytes)==bytes &&
+            png_image_write_to_file(&image,name,0,pixels,0,NULL);
+    png_image_free(&image);
+    free(pixels);
+    return ok;
+}
 uint64_t blood_ui_set_ui_scale(uint64_t host,uint64_t milli) {
-    Window *w=(Window *)(uintptr_t)host;
-    if (!w || milli<750 || milli>1600) return 0;
+    if (!live_host(host) || milli<750 || milli>1600) return 0;
+    Window *w=active;
     w->input.zoom=milli/1000.f;
     resize_scene(w);
     return 1;
 }
-float blood_ui_ui_scale(uint64_t host) { return ((Window *)(uintptr_t)host)->input.zoom; }
+float blood_ui_ui_scale(uint64_t host) { return live_host(host)?active->input.zoom:0; }
 uint64_t blood_ui_image(uint64_t host,uint64_t id,const uint8_t *rgba,uint64_t len,uint64_t width,uint64_t height) {
-    return aurora_image_upload(((Window *)(uintptr_t)host)->renderer,id,rgba,len,width,height);
+    return live_host(host)?aurora_image_upload(active->renderer,id,rgba,len,width,height):0;
 }
 uint64_t blood_ui_image_release(uint64_t host,uint64_t id) {
-    return aurora_image_release(((Window *)(uintptr_t)host)->renderer,id);
+    return live_host(host) && aurora_image_release(active->renderer,id);
 }
 uint64_t blood_ui_now_ns(void) { return input_now(); }
-
-static bool live_host(uint64_t h) {
-    return active && active->opened && h==(uintptr_t)active;
-}
 
 uint64_t blood_ui_adopt(uint64_t h) { return live_host(h) ? h : 0; }
 
@@ -414,31 +556,71 @@ uint64_t blood_ui_display_at_pointer(uint64_t h,DisplayMetrics *out,uint64_t cap
 }
 
 uint64_t blood_ui_open(uint64_t width, uint64_t height, const uint8_t *title, uint64_t len, uint64_t kind) {
-    if (!active || active->opened || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD) return 0;
+    if (!windows[0] || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD) return 0;
     if (!width || !height || width>16384 || height>16384) return 0;
+    unsigned slot=0;
+    while (slot<AURORA_WINDOWS && windows[slot] && windows[slot]->opened) slot++;
+    if (slot==AURORA_WINDOWS) return 0;
+    Window *w=slot ? new_secondary(windows[0]) : windows[0];
+    if (!w || !select_window(w)) return 0;
+    if (w->handle) {
+        if (!init_graphics(w)) { release_graphics(w); return 0; }
+        input_reset(&w->input);
+        w->input.zoom=1;
+        w->input.failed=false;
+        w->responsive=true;
+        resize_scene(w);
+        for (unsigned i=0;i<32;i++) {
+            free(w->input.payload[i]);
+            w->input.payload[i]=NULL;
+        }
+        w->input.head=w->input.length=w->payload_len=0;
+        w->input.repeat_at=w->input.selection_serial=0;
+        w->hidden=false;
+        w->captured=false;
+    }
+    w->handle=++generation;
+    w->input.wake_fd=wake_open(w->handle);
+    if (w->input.wake_fd<0) {
+        if (slot) release_secondary(w);
+        else release_graphics(w);
+        return 0;
+    }
+    windows[slot]=w;
+    opened++;
     active->responsive=fabsf(width-content_width(active)/active->input.scale)<1.f &&
                        fabsf(height-content_height(active)/active->input.scale)<1.f;
     active->requested_width=width;
     active->requested_height=height;
     resize_scene(active);
-    active->input.wake_fd=wake_open((uintptr_t)active);
-    if (active->input.wake_fd<0) return 0;
     active->opened=true;
     active->light=(kind&UI_WINDOW_LIGHT)!=0;
-    blood_ui_set_title((uintptr_t)active,title,len);
-    return (uintptr_t)active;
+    blood_ui_set_title(w->handle,title,len);
+    return w->handle;
 }
 
 uint64_t blood_ui_close(uint64_t host) {
-    if (!active || host!=(uintptr_t)active) return 0;
-    wake_close(host);
+    if (!live_host(host)) return 0;
     active->opened=false;
+    opened--;
+    if (active->secondary) {
+        for (unsigned i=1;i<AURORA_WINDOWS;i++) if (windows[i]==active) windows[i]=NULL;
+        release_secondary(active);
+    } else {
+        wake_close(host);
+        ime_update(&active->input,false,NULL,0,0,0);
+        release_graphics(active);
+        if (!active->surface) return 0;
+        wl_surface_attach(active->surface,NULL,0,0);
+        wl_surface_commit(active->surface);
+        wl_display_flush(active->display);
+    }
     return 0;
 }
 
 uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t cap) {
-    Window *w = (Window *)(uintptr_t)host;
-    if (!w || !next || !cap) return 0;
+    if (!live_host(host) || !next || !cap) return 0;
+    Window *w=active;
     uint64_t deadline = input_now() + (wait > 2000 ? 2000 : wait)*1000000;
     if (w->scripted && w->motion) {
         int step=w->step++;
@@ -459,7 +641,12 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t c
         } else if (step==6) deadline=input_now()+5000000;
         else input_push(&w->input, 10, 0, 0);
     }
-    if (w->hidden) deadline=UINT64_MAX;
+    // Runner blocks on the first window only. Wake it for input or work
+    // belonging to any sibling, then let each poll drain its own queue.
+    if (!w->scripted && (opened>1 || !wait)) {
+        blood_ui_wait(wait);
+        deadline=input_now();
+    } else if (wait && w->hidden && opened==1) deadline=UINT64_MAX;
     if (!w->failed && input_next(&w->input, w->display, next, w->payload, sizeof w->payload, deadline)<0)
         w->failed=true;
     if (w->failed) *next=(HostEvent){.kind=10,.t_ns=input_now()};
@@ -474,8 +661,8 @@ uint64_t blood_ui_poll_live(uint64_t host, uint64_t ms, HostEvent *ev, uint64_t 
 }
 
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const ImeCursor *c, uint64_t count) {
-    Window *w=(Window *)(uintptr_t)host;
-    if (!c || !count) return 0;
+    if (!live_host(host) || !c || !count) return 0;
+    Window *w=active;
     float scale=w->input.scale;
     if (w->input.ime && c->active) {
         int x=c->x*scale,y=c->y*scale,a=fmaxf(1,c->w*scale),b=fmaxf(1,c->h*scale);
@@ -500,29 +687,32 @@ uint64_t blood_ui_aurora_surrounding(uint64_t host,const uint8_t *text,uint64_t 
 }
 
 uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *buf, uint64_t cap) {
-    Window *w=(Window *)(uintptr_t)host;
+    if (!live_host(host)) return 0;
+    Window *w=active;
     if (!buf || cap<w->payload_len) return 0;
     memcpy(buf,w->payload,w->payload_len);
     return w->payload_len;
 }
 uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *buf, uint64_t cap) {
     uint64_t n=blood_ui_ime_preedit(host,buf,cap);
-    ((Window *)(uintptr_t)host)->payload_len=0;
+    if (n) active->payload_len=0;
     return n;
 }
 
 float blood_ui_measure_text(uint64_t host,const uint8_t *s,uint64_t n,float pt,uint64_t face,
                             const uint8_t *family,uint64_t len) {
-    Window *w=(Window *)(uintptr_t)host;
+    if (!live_host(host)) return 0;
+    Window *w=active;
     return ui_text_measure(aurora_fonts(w->text),w->input.scale,s,n,pt,face,family,len);
 }
 
 uint64_t blood_ui_font_metrics(uint64_t host,float pt,uint64_t face,float *out,uint64_t cap) {
-    Window *w=(Window *)(uintptr_t)host;
+    if (!live_host(host)) return 0;
+    Window *w=active;
     return cap>=4 && out && ui_text_font_metrics(aurora_fonts(w->text),pt,face,out) ? 4 : 0;
 }
 
-// Single maximized surface. Optional desktop services are not advertised.
+// Optional desktop services are not advertised.
 uint64_t blood_ui_gpu_fence(uint64_t h,uint64_t t) { (void)h;(void)t;return 0; }
 uint64_t blood_ui_set_visible(uint64_t h,uint64_t v) { (void)h;return v==1; }
 uint64_t blood_ui_set_min_size(uint64_t h,float x,float y) { (void)h;(void)x;(void)y;return 0; }
@@ -532,12 +722,13 @@ uint64_t blood_ui_set_overlay_hits(uint64_t h,const ClipRect *r,uint64_t n,uint6
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h;return 0; }
 uint64_t blood_ui_panel_origin(uint64_t h,float *xy,uint64_t n) { (void)h;(void)xy;(void)n;return 0; }
 uint64_t blood_ui_clipboard_read(uint64_t h,uint8_t *s,uint64_t n) {
-    Window *w=(Window *)(uintptr_t)h;
-    return clipboard_read(&w->clipboard,w->display,s,n);
+    if (!live_host(h)) return 0;
+    return clipboard_read(&windows[0]->clipboard,active->display,s,n);
 }
 uint64_t blood_ui_clipboard_write(uint64_t h,const uint8_t *s,uint64_t n) {
-    Window *w=(Window *)(uintptr_t)h;
-    return clipboard_write(&w->clipboard,w->input.selection_serial,s,n);
+    if (!live_host(h)) return 0;
+    Window *w=active;
+    return clipboard_write(&windows[0]->clipboard,w->input.selection_serial,s,n);
 }
 uint64_t blood_ui_a11y_update(uint64_t h,const A11yNode *a,uint64_t n,const uint64_t *r,uint64_t m,
                               const uint8_t *s,uint64_t l,uint64_t f,uint64_t c) {
@@ -634,7 +825,8 @@ uint64_t blood_ui_present_frame(uint64_t host,const QuadInst *q,uint64_t nq,cons
     const StrokeInst *s,uint64_t ns,const ImageInst *images,uint64_t nm,const ClipRect *clips,uint64_t nc,
     uint64_t flags,uint64_t sidebar) {
     (void)sidebar;
-    Window *w=(Window *)(uintptr_t)host;
+    if (!live_host(host)) return 0;
+    Window *w=active;
     if (w->hidden) return 0;
     uint64_t start=input_now();
     int width=w->width,height=w->height;
@@ -648,11 +840,51 @@ uint64_t blood_ui_present_frame(uint64_t host,const QuadInst *q,uint64_t nq,cons
     }
     if (w->offscreen && !begin_offscreen(w,w->width,w->height)) w->failed=true;
     if (!w->failed && !draw_frame(w,q,nq,r,nr,bytes,len,clips,nc,t,nt,s,ns,icons,ni,images,nm)) w->failed=true;
+    w->captured=w->offscreen && !w->failed;
     glBindFramebuffer(GL_FRAMEBUFFER,0);
     w->width=width;
     w->height=height;
     w->offscreen=false;
     return (input_now()-start)/1000;
+}
+
+static bool windows_test(void) {
+    uint64_t a=blood_ui_open(360,800,(const uint8_t *)"First",5,0);
+    if (!a) return false;
+    Window *root=active;
+    glClearColor(0,0,1,1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!eglSwapBuffers(eglGetCurrentDisplay(),root->target)) return false;
+    uint64_t b=blood_ui_open(360,800,(const uint8_t *)"Second",6,UI_WINDOW_LIGHT);
+    if (!b || b==a || active->target==root->target) return false;
+    glClearColor(0,1,0,1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!eglSwapBuffers(eglGetCurrentDisplay(),active->target)) return false;
+    if (!live_host(a) || eglGetCurrentSurface(EGL_DRAW)!=root->target) return false;
+    if (!blood_ui_post_event(b,102,0,0,0)) return false;
+    HostEvent ev;
+    if (!blood_ui_poll(a,1000,&ev,1) || !wake_next(windows[1]->input.wake_fd,&ev) || ev.kind!=102) return false;
+    blood_ui_close(a);
+    if (blood_ui_post_event(a,100,0,0,0) || !blood_ui_post_event(b,101,0,0,0)) return false;
+    blood_ui_wait(500);
+    if (!live_host(b) || !wake_next(active->input.wake_fd,&ev) || ev.kind!=101) return false;
+    blood_ui_present_frame(b,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,UI_PRESENT_OFFSCREEN,0);
+    uint8_t path[]="/tmp/blood-window-XXXXXX";
+    int fd=mkstemp((char *)path);
+    if (fd<0) return false;
+    close(fd);
+    png_image img={.version=PNG_IMAGE_VERSION};
+    bool ok=blood_ui_screenshot(b,path,sizeof path-1) &&
+            png_image_begin_read_from_file(&img,(char *)path) &&
+            img.width==(unsigned)active->frame_width && img.height==(unsigned)active->frame_height;
+    unlink((char *)path);
+    png_image_free(&img);
+    if (!ok) return false;
+    uint64_t c=blood_ui_open(360,800,(const uint8_t *)"Third",5,0);
+    blood_ui_close(b);
+    if (!c || c==a || live_host(a) || live_host(b) || !live_host(c)) return false;
+    blood_ui_close(c);
+    return !opened && !glGetError();
 }
 #else
 static bool pixel(int x, int y, int height, int red, int green) {
@@ -807,8 +1039,9 @@ static bool mixed_text(AuroraText *text,int width,int height) {
 
 int main(int argc, char **argv) {
 #ifdef AURORA_APP
-    bool live = argc == 1 || (argc == 2 && !strcmp(argv[1], "--wayland-test"));
-    if (!live && (argc != 2 || strcmp(argv[1], "--test"))) return 2;
+    bool multi=argc==2 && (!strcmp(argv[1],"--windows") || !strcmp(argv[1],"--wayland-windows"));
+    bool live = argc == 1 || (argc == 2 && (!strcmp(argv[1], "--wayland-test") || !strcmp(argv[1],"--wayland-windows")));
+    if (!live && !multi && (argc != 2 || strcmp(argv[1], "--test"))) return 2;
     Window w = {.width = 720, .height = 1600, .scripted = argc == 2, .input.scale=2,
                 .input.zoom=1, .input.owner=&w, .input.viewport=resize_scene};
 #ifdef AURORA_SHOWCASE
@@ -841,6 +1074,9 @@ int main(int argc, char **argv) {
 #define CHECK(expr) do { if (!(expr)) { \
     fprintf(stderr, "failed: %s (EGL %#x)\n", #expr, eglGetError()); goto done; \
 } } while (0)
+#ifdef AURORA_APP
+    if (multi) w.scripted=false;
+#endif
     if (live) CHECK(open_window(&w));
     d = eglGetDisplay(live ? (EGLNativeDisplayType)w.display : EGL_DEFAULT_DISPLAY);
     CHECK(eglInitialize(d, NULL, NULL));
@@ -881,17 +1117,21 @@ int main(int argc, char **argv) {
     if (w.scripted) CHECK(mixed_text(w.text,w.width,w.height));
 #endif
     resize_scene(&w);
-    active=&w;
+    w.target=surface;
+    window_config=cfg;
+    windows[0]=active=&w;
 #ifdef AURORA_NGF
     if (live) w.feedback=feedback_open();
     if (live && w.scripted && w.feedback)
         printf("NGF accepted: %d\n",feedback_play(w.feedback,UI_HAPTIC_LEVEL_CHANGE));
 #endif
-    uint8_t exit_code=AURORA_ENTRY(content_width(&w)/w.input.scale,content_height(&w)/w.input.scale);
-    wake_close((uintptr_t)&w);
-    active=NULL;
+    uint8_t exit_code=multi ? !windows_test() : AURORA_ENTRY(content_width(&w)/w.input.scale,content_height(&w)/w.input.scale);
+    for (unsigned i=1;i<AURORA_WINDOWS;i++) if (windows[i]) release_secondary(windows[i]);
+    wake_close(w.handle);
+    windows[0]=active=NULL;
     if (exit_code) fprintf(stderr,"Blood exit code: %u\n",exit_code);
     CHECK(!exit_code && !w.failed);
+    if (multi) puts("PASS independent surfaces, wake, PNG and stale handles");
     if (w.scripted && w.motion) {
         printf("Motion Lab: %u frames, start=%d moving=%d end=%d\n",w.frames,w.started,w.moved,w.settled);
         CHECK(w.settled);

@@ -7,7 +7,7 @@ void keyboard_bind(AuroraInput *in, struct wl_seat *seat, bool available) {
 }
 void keyboard_repeat(AuroraInput *in,uint64_t now) { (void)in; (void)now; }
 void ime_close(AuroraInput *in) { (void)in; }
-bool wake_next(HostEvent *ev) { (void)ev; return false; }
+bool wake_next(int port,HostEvent *ev) { (void)port; (void)ev; return false; }
 static void changed(void *owner) { ++*(int *)owner; }
 
 int main(void) {

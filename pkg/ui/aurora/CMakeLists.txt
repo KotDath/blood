@@ -118,6 +118,8 @@ target_link_libraries(${PROJECT_NAME} PRIVATE "${CORE_ARCHIVE}" EGL GLESv2
     wayland-egl wayland-client ${xkb_lib} ${font_libs} Fontconfig::Fontconfig PNG::PNG m pthread)
 install(TARGETS ${PROJECT_NAME} DESTINATION bin)
 enable_testing()
+add_test(NAME windows COMMAND ${PROJECT_NAME} --windows)
+set_tests_properties(windows PROPERTIES ENVIRONMENT "EGL_PLATFORM=surfaceless" TIMEOUT 20)
 add_executable(aurora-input-test input_test.c)
 target_compile_definitions(aurora-input-test PRIVATE AURORA_SWIPE)
 target_compile_options(aurora-input-test PRIVATE -Wall -Wextra -Werror)

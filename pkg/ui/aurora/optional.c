@@ -1,13 +1,9 @@
-// Optional WindowHost operations unavailable on the single maximized surface.
+// Optional WindowHost operations unavailable on Aurora.
 // Keep them linkable so applications can use their normal capability fallbacks.
 #include "../ui_host_abi.h"
 
 uint64_t blood_ui_set_window_level(uint64_t h,uint64_t level) { (void)h;(void)level;return 0; }
 uint64_t blood_ui_set_cursor(uint64_t h,uint32_t kind) { (void)h;(void)kind;return 0; }
-void blood_ui_wait(uint64_t ms) { (void)ms; }
-uint64_t blood_ui_screenshot(uint64_t h,const uint8_t *p,uint64_t n) {
-    (void)h;(void)p;(void)n;return 0;
-}
 uint64_t blood_ui_register_hotkey(uint64_t h,uint64_t id,uint64_t key,uint64_t mods) {
     (void)h;(void)id;(void)key;(void)mods;return 0;
 }

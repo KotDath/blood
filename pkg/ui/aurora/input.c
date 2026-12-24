@@ -81,7 +81,7 @@ int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev, uint8
     while (!in->length && !in->failed) {
         if (display && wl_display_dispatch_pending(display) < 0) return -1;
         if (in->length || in->failed) break;
-        if (wake_next(ev)) return 0;
+        if (wake_next(in->wake_fd,ev)) return 0;
         int timeout = -1;
         uint64_t wake = in->repeat_at && in->repeat_at < deadline ? in->repeat_at : deadline;
         if (in->coast_ns && in->coast_ns < wake) wake=in->coast_ns;

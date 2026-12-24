@@ -20,7 +20,7 @@ jobs:
       LIBGL_ALWAYS_SOFTWARE: '1'
       EGL_PLATFORM: surfaceless
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install host libraries
@@ -45,6 +45,7 @@ jobs:
           blood test pkg/ui/aurora/
           clang -std=c17 -Wall -Wextra -Werror -fsyntax-only $(pkg-config --cflags dbus-1) pkg/ui/aurora/feedback.c
           blood run aurora.main -- examples/aurora/hello --host
+          blood run aurora.main -- examples/aurora/files --host
           blood run aurora.main -- examples/aurora/workout --host --emoji-font /usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
       - name: Cross-compile ARM64 Blood archive
         run: |

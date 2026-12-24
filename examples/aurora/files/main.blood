@@ -1,0 +1,72 @@
+namespace ui.aurora
+
+priv enum Msg { Open, Cancel, Folder, Up, Prev, Next, Pick { rev: u64, index: u64 } }
+priv struct App { picker: Picker, selected: str = "", showing: bool = true }
+
+priv fn button(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
+    let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x254967u32, 1.0)),
+        radius: 9.0, text_align: .Some(.Center), font: ui.Font.sized(15.0, ui.FACE_MEDIUM) })
+    v.button_box(key, text, .Fill, .Fixed(46.0), style, move msg)
+}
+
+priv fn draw(s: App, mut v: ui.View<Msg>) {
+    let p = s.picker
+    let pad = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+    let text = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), font: ui.Font.sized(17.0, ui.FACE_MEDIUM) })
+    let row = ui.Box { w: .Fill, h: .Hug, gap: 6.0 }
+    v.col("root", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 10.0 }) { v =>
+        if s.showing {
+            v.text_box("dir", p.dir, .Fill, .Fixed(48.0), text)
+            v.row("actions", row) { v =>
+                if p.parents.len() > 0 { button(mut v, "up", "Up", .Up) }
+                button(mut v, "here", "Use folder", .Folder)
+                button(mut v, "cancel", "Cancel", .Cancel)
+            }
+            if p.error.len > 0 { v.text_box("error", p.error, .Fill, .Fixed(30.0), text) }
+            else if p.entries.len() == 0 { v.text_box("empty", "Empty folder", .Fill, .Fixed(30.0), text) }
+            if p.entries.len() > 50 {
+                v.row("pages", row) { v =>
+                    if p.page > 0 { button(mut v, "prev", "Previous", .Prev) }
+                    if p.page + 50 < p.entries.len() { button(mut v, "next", "Next", .Next) }
+                }
+            }
+            v.scroll("list-${p.revision}-${p.page}", ui.Box.fill()) { v =>
+                v.col("items", row) { v =>
+                    let end = if p.page + 50 < p.entries.len() { p.page + 50 } else { p.entries.len() }
+                    for i in p.page..end {
+                        let e = p.entries[i]
+                        let name = if e.kind is .Dir { "${e.name} /" } else { e.name.clone() }
+                        button(mut v, "item-$i", name, .Pick { rev: p.revision, index: i })
+                    }
+                }
+            }
+        } else {
+            v.text_box("selection", if s.selected.len > 0 { s.selected } else { "Nothing selected" }, .Fill, .Fixed(100.0), text)
+            button(mut v, "open", "Choose a file or folder", .Open)
+        }
+    }
+}
+
+priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+    match msg {
+        .Open => { refresh(mut s.picker); s.showing = true }
+        .Cancel => s.showing = false
+        .Folder => { s.selected = s.picker.dir.clone(); s.showing = false }
+        .Up => up(mut s.picker)
+        .Prev => { if s.picker.page >= 50 { s.picker.page -= 50 } }
+        .Next => { if s.picker.page + 50 < s.picker.entries.len() { s.picker.page += 50 } }
+        .Pick { rev, index } => {
+            if choose(mut s.picker, rev, index) is .Some(path) { s.selected = move path; s.showing = false }
+        }
+    }
+    cmds
+}
+
+pub fn run(width: f32, height: f32) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.len == 0 { return 1 }
+    let picker = Picker { dir: "${home}/.local/share/ru.kotdath/bloodfiles" }
+    try { std.sys.Fs.make_dir_all("${picker.dir}/Notes")? } catch { std.sys.IoError { .. } => return 1 }
+    refresh(mut picker)
+    ui.run("Blood Files", width, height, App { picker: move picker }, draw, update)
+}

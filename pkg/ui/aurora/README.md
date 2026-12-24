@@ -1,7 +1,7 @@
 # Blood UI on Aurora OS
 
 `counter.blood` calls the standard `ui.run` with its model, view and update.
-The C host implements the single-window subset of `ui.WindowHost`, borrows each frame synchronously,
+The C host implements `ui.WindowHost` for standard windows, borrows each frame synchronously,
 draws it with EGL / GLES 3.0 and waits for Wayland input or a monotonic
 deadline. It follows [SaveGame's Aurora Godot port](https://github.com/savegame/godot/blob/4.7_auroraos/platform/linuxbsd/wayland/wayland_thread.cpp)
 for maximized `wl_shell` windows. The compositor's surface extension and
@@ -27,7 +27,9 @@ host. To try them without replacing the installed compiler:
 ```sh
 blood build --dev blood.drive.main -o /tmp/blood-aurora
 /tmp/blood-aurora build --target aurora examples/aurora/hello
+/tmp/blood-aurora build --target aurora examples/aurora/workout -- --arch aarch64
 /tmp/blood-aurora run --target aurora examples/aurora/hello
+/tmp/blood-aurora run --target aurora examples/aurora/files
 /tmp/blood-aurora run --target aurora examples/aurora/workout -- --arch aarch64 --device tablet
 ```
 
@@ -152,6 +154,10 @@ EGL_PLATFORM=surfaceless host/aurora-render-test --bench
 
 `--bench` measures 500 batches of 256 plain quads per sample after warmup,
 including a GPU synchronization per sample. It uses a 128×128 pbuffer.
+The `windows` test (`--windows` on a host, `--wayland-windows` on Aurora)
+opens two surfaces, switches EGL targets, checks independent event queues,
+closes the first, checks a PNG from the second and rejects stale handles
+after reuse. The Wayland variant needs a running compositor.
 `aurora-clipboard-test` covers four UTF-8 MIME spellings, partial reads,
 the 1 MiB boundary, a stalled sender and truncated UTF-8.
 `aurora-input-test` replays contact IDs in both release orders, coordinate
@@ -289,7 +295,14 @@ The exported function takes `(width: f32, height: f32) -> u8` and calls
 `ui.run` with a title. The supplied RPM metadata and scripted input target
 the counter. Provide matching desktop and spec files for a different ID.
 
-The host handles one maximized window, touch gestures or left mouse
+The host supports up to four standard maximized windows on the UI thread.
+They share one Wayland connection, clipboard and EGL context. Each has
+its own surface, renderer, text atlas and event queue. A blocking poll
+in a multi-window runner wakes for work on any open window. The compositor
+controls stacking and visibility. Two surfaces were tested on the emulator;
+there is no desktop-style placement or panel support.
+
+The host handles touch gestures or left mouse
 button, wheel, hardware keys via the compositor's XKB map, key repeat
 when the compositor advertises a positive rate, UTF-8 Wayland
 clipboard (up to 1 MiB), system IME and hide/restore/close. Interactive scale uses
@@ -316,6 +329,9 @@ FreeType and HarfBuzz provide measurement and atlas rendering. The GLES
 passes respect base/overlay draw bands: rounded fills, borders, gradients
 and shadows, triangles, uploaded RGBA images, strokes, Unicode icon
 fallbacks and text. Offscreen passes support top-down BGRA8 sRGB readback.
+`Window.screenshot` writes the latest offscreen frame to PNG. Call it
+before the next onscreen present: EGL may discard pixels after swapping,
+and the host avoids an extra full-frame copy during normal presentation.
 External slots accept CPU uploads in RGBA or BGRA order with row padding.
 Limits: 256 image slots, 64 external slots, 512 clips/runs/icons combined,
 4096 glyphs per pass. Curved dash spacing uses the curve parameter and
@@ -329,10 +345,15 @@ the profile and device determine whether the user feels it.
 
 The 5.2.1.200 emulator exposes neither an AT-SPI bus nor an XDG desktop
 FileChooser portal. The Documents portal alone cannot show a picker.
+`examples/aurora/files` demonstrates an in-app Blood picker for files and
+directories. The example creates `Notes` under its private data directory.
+It lists 50 entries per page and skips hidden entries, links and special
+files. It grants no permissions. The root limits UI navigation only;
+use the OS sandbox to enforce access and handle errors when opening a
+selected path, which can change after enumeration.
 Aurora's documented [Pickers](https://developer.auroraos.ru/doc/5.2.0/software_development/reference/interface_and_interaction/pickers)
 and [SafeZoneRect](https://developer.auroraos.ru/doc/5.2.0/software_development/guides/qml/screen_insets)
 interfaces require Silica/QML. Keep accessibility disabled until there is
 a supported service for registering the accessible tree and its events.
 The ABI also includes optional operations that return unsupported, including
-native window glass, accessibility, global hotkeys and
-desktop multi-window services.
+native window glass, accessibility, global hotkeys and window levels.
