@@ -49,6 +49,27 @@ Run the resulting executable with `--wayland-test` on the emulator, or
 without arguments for continuous rendering (Escape quits). `aurora-wake-test`
 checks cross-thread posting, one-shot FD readiness, rearm and cancellation.
 
+For an application with a `run() -> u8 needs { ui.WindowHost }` entry,
+pass its Blood files as a semicolon-separated list, its qualified function
+and a short name. The files are compiled with the dependencies of `ui.aurora`.
+For example, the unmodified Motion Lab uses two sources:
+
+```sh
+cmake -DTARGET_CPU=x64 -DAURORA_NAME=motion -DAURORA_RUN=ui.motion_lab.run \
+  "-DAURORA_SOURCE=$src/../examples/motion_lab.blood;$src/../examples/motion_lab_views.blood" \
+  -P "$src/core.cmake"
+core=/absolute/path/to/motion-x64-HASH.a
+cmake -S "$src" -B motion -DCORE_ARCHIVE="$core" \
+  -DAURORA_ENTRY=blood_aurora_motion -DTEXT_PROTOCOL="$TEXT_PROTOCOL"
+cmake --build motion -j4
+(cd motion && ctest --output-on-failure)
+```
+
+The Motion Lab test selects Segmented Pill, moves from All to Done and
+checks the rendered start, intermediate and destination pixels. Use the
+720×1600 emulator in portrait for `--wayland-test`. Its desktop layout is
+scaled to fit; a phone application should design for the logical window width.
+
 `core.cmake` strips desktop link directives in a temporary copy of the
 workspace. The original Linux backend is untouched. The standalone GPU
 test needs no Blood archive. It checks gradients, shadows, clipping,
@@ -83,7 +104,7 @@ and m4 available (set `-DMESON=/path/to/meson.py` for an unpacked Meson):
 cmake -S "$src" -B "$out/sdk-build" -DAURORA_RPM=ON \
   -DCORE_ARCHIVE="$core" -DTEXT_PROTOCOL="$TEXT_PROTOCOL" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$out/sdk-build" --target rpm -j4
-rpm="$out/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0.1-6.x86_64.rpm"
+rpm="$out/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0.1-7.x86_64.rpm"
 rpm-validator -p regular --color never "$rpm"
 ```
 
@@ -117,7 +138,7 @@ Copy the signed x86_64 package to the emulator's Downloads directory.
 In an unlocked user session:
 
 ```sh
-rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-6.x86_64.rpm"
+rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-7.x86_64.rpm"
 gdbus call --system --dest ru.omp.APM --object-path /ru/omp/APM \
   --method ru.omp.APM.Install "$rpm" '{}'
 # After APM reports success:
@@ -158,6 +179,8 @@ custom archives for grapheme counting. Context is cleared on blur and
 omitted above 3900 bytes. Surrounding deletion accepts whole graphemes at
 a collapsed caret when the input queue can hold the edit and commit.
 
+The EGL window requests sRGB encoding after linear blending. Drivers without
+`EGL_KHR_gl_colorspace` fall back to their default surface and may look darker.
 FreeType and HarfBuzz provide measurement and atlas rendering. The GLES
 passes respect base/overlay draw bands: rounded fills, borders, gradients
 and shadows, triangles, uploaded RGBA images, strokes, Unicode icon

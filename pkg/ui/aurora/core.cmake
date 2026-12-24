@@ -38,19 +38,33 @@ insert_before(window/run.blood "    sh.flush_with_anim(bytes," [=[    flush_ime(
     ui.engine.aurora_sync_field(w, sh.core.host_handle())]=])
 configure_file("${CMAKE_CURRENT_LIST_DIR}/surrounding.blood.in" "${stage}/pkg/ui/slab/aurora_context.blood" COPYONLY)
 if(AURORA_SHOWCASE)
-    set(example showcase)
+    set(AURORA_SOURCE "${root}/pkg/ui/examples/smoke.blood")
+    set(AURORA_RUN ui.smoke.run)
+    set(AURORA_NAME showcase)
+endif()
+if(AURORA_SOURCE)
+    if(NOT AURORA_NAME MATCHES "^[a-z][a-z0-9_]*$" OR
+       NOT AURORA_RUN MATCHES "^[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)+$")
+        message(FATAL_ERROR "Pass AURORA_SOURCE, AURORA_NAME and a qualified AURORA_RUN function")
+    endif()
+    set(example "${AURORA_NAME}")
     file(REMOVE "${stage}/pkg/ui/aurora/counter.blood")
-    configure_file("${root}/pkg/ui/examples/smoke.blood" "${stage}/pkg/ui/aurora/smoke.blood" COPYONLY)
-    file(WRITE "${stage}/pkg/ui/aurora/showcase.blood" [=[
+    set(index 0)
+    foreach(source IN LISTS AURORA_SOURCE)
+        configure_file("${source}" "${stage}/pkg/ui/aurora/app${index}.blood" COPYONLY)
+        math(EXPR index "${index}+1")
+    endforeach()
+    string(CONFIGURE [=[
 namespace ui.aurora
 
-@export("blood_aurora_showcase")
-pub fn showcase(width: f32, height: f32) -> u8 needs { ui.WindowHost } {
+@export("blood_aurora_@AURORA_NAME@")
+pub fn app_entry(width: f32, height: f32) -> u8 needs { ui.WindowHost } {
     let _ = width
     let _ = height
-    ui.smoke.run()
+    @AURORA_RUN@()
 }
-]=])
+]=] entry @ONLY)
+    file(WRITE "${stage}/pkg/ui/aurora/entry.blood" "${entry}")
 endif()
 file(READ "${root}/pkg/ui/package.blood" manifest)
 string(FIND "${manifest}" "        common: Link" start)

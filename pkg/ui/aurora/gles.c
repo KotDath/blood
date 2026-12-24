@@ -523,9 +523,13 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,q->backdrop);
     if (frost) {
-        GLint viewport[4];
+        GLint viewport[4], fbo=0, encoding=GL_LINEAR;
         glGetIntegerv(GL_VIEWPORT,viewport);
-        glCopyTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,viewport[0],viewport[1],viewport[2],viewport[3],0);
+        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING,&fbo);
+        glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER,fbo?GL_COLOR_ATTACHMENT0:GL_BACK,
+                                               GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,&encoding);
+        glCopyTexImage2D(GL_TEXTURE_2D,0,encoding==GL_SRGB?GL_SRGB8_ALPHA8:GL_RGBA8,
+                         viewport[0],viewport[1],viewport[2],viewport[3],0);
     }
     glBindBuffer(GL_ARRAY_BUFFER, q->clips);
     glBufferData(GL_ARRAY_BUFFER, count*sizeof(ClipRect), NULL, GL_STREAM_DRAW);

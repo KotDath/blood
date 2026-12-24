@@ -1,6 +1,7 @@
 // Exercise the same renderer on a Mesa pbuffer or an Aurora Wayland surface.
 #include "gles.h"
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <wayland-client.h>
 #include <wayland-egl.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@ typedef struct {
     float requested_width, requested_height;
     bool hidden, light;
     bool showcase, offscreen, readback;
+    bool motion, started, moved, settled;
     GLuint fbo, color;
     int frame_width, frame_height;
     unsigned frames;
@@ -336,7 +338,12 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t c
     Window *w = (Window *)(uintptr_t)host;
     if (!w || !next || !cap) return 0;
     uint64_t deadline = input_now() + (wait > 2000 ? 2000 : wait)*1000000;
-    if (w->scripted && w->showcase) {
+    if (w->scripted && w->motion) {
+        int step=w->step++;
+        if (step==1 || step==2) input_push(&w->input,step+3,110*16,182*16);
+        if (step==5 || step==6) input_push(&w->input,step-1,720*16,158*16);
+        if (step>65 || w->settled) input_push(&w->input,10,0,0);
+    } else if (w->scripted && w->showcase) {
         if (++w->step>6) input_push(&w->input,10,0,0);
     } else if (w->scripted && !w->failed) {
         int step = w->step++;
@@ -354,7 +361,7 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t c
     if (!w->failed && input_next(&w->input, w->display, next, w->payload, sizeof w->payload, deadline)<0)
         w->failed=true;
     if (w->failed) *next=(HostEvent){.kind=10,.t_ns=input_now()};
-    if (w->scripted && !w->showcase && w->step==7 && (next->kind!=1 || next->t_ns<deadline)) w->failed=true;
+    if (w->scripted && !w->showcase && !w->motion && w->step==7 && (next->kind!=1 || next->t_ns<deadline)) w->failed=true;
     w->payload_len=next->kind==16 ? (uint32_t)next->a : next->kind==15 ? next->mods : 0;
     return 1;
 }
@@ -462,7 +469,26 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
         if (!aurora_text_draw(w->text,runs,nr,icons,ni,layer,band,bytes,len,clips,nc,w->width,w->height,scale,w->light)) return false;
     }
 #undef SPANS
-    if (w->scripted && !w->showcase) {
+    if (w->scripted && w->motion && w->step>=3) {
+        // Sample the selection pill above the text baseline, in logical points.
+        GLubyte row[384*4];
+        int span=lroundf(384*scale);
+        if (span>384 || span<4) return false;
+        glReadPixels(lroundf(396*scale),w->height-lroundf(149*scale),span,1,GL_RGBA,GL_UNSIGNED_BYTE,row);
+        if (glGetError()) return false;
+        int total=0,sum=0;
+        for (int i=0;i<span;i++) {
+            if (row[4*i+2]>180 && row[4*i+2]>row[4*i]+100) { total++;sum+=i; }
+        }
+        if (total>span/12) {
+            float center=(float)sum/total/span;
+            if (w->step<=6 && center<0.24f) w->started=true;
+            if (w->started && center>0.24f && center<0.76f) w->moved=true;
+            // llvmpipe can finish the spring in fewer presentations than a GPU.
+            if (w->moved && fabsf(center-0.875f)<0.02f && fabsf((float)total/span-0.25f)<0.03f)
+                w->settled=true;
+        }
+    } else if (w->scripted && !w->showcase && !w->motion) {
         // The top segment is lit for zero, dark for one. The right stays lit.
         GLubyte top[4], right[4];
         glReadPixels(w->width / 2, w->height - 89, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
@@ -617,6 +643,9 @@ int main(int argc, char **argv) {
 #ifdef AURORA_SHOWCASE
     w.showcase=true;
 #endif
+#ifdef AURORA_MOTION
+    w.motion=true;
+#endif
 #else
     bool live = argc == 2 && !strcmp(argv[1], "--wayland");
     if (argc != 1 && !live) return 2;
@@ -644,8 +673,19 @@ int main(int argc, char **argv) {
     CHECK(eglChooseConfig(d, attrs, &cfg, 1, &n) && n == 1);
     ctx = eglCreateContext(d, cfg, EGL_NO_CONTEXT, version);
     CHECK(ctx != EGL_NO_CONTEXT);
-    surface = live ? eglCreateWindowSurface(d, cfg, (EGLNativeWindowType)w.window, NULL)
-                   : eglCreatePbufferSurface(d, cfg, size);
+#ifdef AURORA_COUNTER
+    // Blood supplies linear premultiplied color. Request hardware sRGB
+    // encoding after blending, leaving offscreen readback in linear RGBA.
+    const char *extensions=eglQueryString(d,EGL_EXTENSIONS);
+    if (live && extensions && strstr(extensions,"EGL_KHR_gl_colorspace")) {
+        const EGLint srgb[]={EGL_GL_COLORSPACE_KHR,EGL_GL_COLORSPACE_SRGB_KHR,EGL_NONE};
+        surface=eglCreateWindowSurface(d,cfg,(EGLNativeWindowType)w.window,srgb);
+        if (surface==EGL_NO_SURFACE) (void)eglGetError();
+    }
+#endif
+    if (surface==EGL_NO_SURFACE)
+        surface = live ? eglCreateWindowSurface(d, cfg, (EGLNativeWindowType)w.window, NULL)
+                       : eglCreatePbufferSurface(d, cfg, size);
     CHECK(surface != EGL_NO_SURFACE);
     CHECK(eglMakeCurrent(d, surface, surface, ctx));
     printf("%s / %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
@@ -661,7 +701,10 @@ int main(int argc, char **argv) {
     active=NULL;
     if (exit_code) fprintf(stderr,"Blood exit code: %u\n",exit_code);
     CHECK(!exit_code && !w.failed);
-    if (w.scripted && w.showcase) {
+    if (w.scripted && w.motion) {
+        printf("Motion Lab: %u frames, start=%d moving=%d end=%d\n",w.frames,w.started,w.moved,w.settled);
+        CHECK(w.settled);
+    } else if (w.scripted && w.showcase) {
         CHECK(w.readback && w.frames>=2);
         printf("PASS ui.smoke: offscreen BGRA readback and %u live frames\n",w.frames);
     } else if (w.scripted) {
