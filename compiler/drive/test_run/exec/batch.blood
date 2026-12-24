@@ -405,11 +405,30 @@ fn k2_record_refusal_and_evict(
     k2_verdict_settle(h, item.remembered, probe_c)
 }
 
+/// Whether a batched test may dispatch through a direct `.Image` backend rather than a linked
+/// LLVM `.Binary`. Matches [[k2_cohort_lane]]: only plain `.Native` tests with no release,
+/// page-guard, or sanitizer mode may use direct images.
+priv fn k2_batch_allows_direct(
+    t: blood.runner.SelectedTest,
+    policy: blood.runner.TestPolicy,
+) -> bool {
+    t.engine is .Native
+        && !t.effective_release()
+        && !policy.effective_release()
+        && !k2_batch_guard(t, policy).enabled()
+        && !blood.runner.resolved_sanitizer(t, policy).is_enabled()
+}
 
-
+/// Whether `t` may join the concurrent native batch in [[k2_flush_native_batch]].
+/// Accepts `.Native`, `.Release`, and `.Guarded` host tests (matching [[k2_cohort_lane]]);
+/// direct `.Image` artifacts stay restricted to plain `.Native` via [[k2_batch_allows_direct]],
+/// while release, guarded, and sanitized cohorts run their linked `.Binary` concurrently up to
+/// [[k2_parallel_dispatch_width]].
 fn k2_batch_eligible(t: blood.runner.SelectedTest, cut: Option<str>, policy: blood.runner.TestPolicy, exec: K2Exec) -> bool needs { std.os.Libc } {
     if t.target != blood.drive_core.host_target_triple() || t.abi.vm_only() { return false }
-    if !(t.engine is .Native) || cut is .Some(_) || policy.trace { return false }
+    if !(t.engine is .Native | .Release | .Guarded) || cut is .Some(_) || policy.trace {
+        return false
+    }
     if blood.drive_core.env_text("BLOOD_DEV_CAPTURE") != "" { return false }
     let tier: blood.query.TestTier = if t.process { .HostEffectful } else { t.cone.tier }
     // `.Seeds` is accepted only for `SeedRing`; `.Single` still requires `policy.source is .Default`.
@@ -420,11 +439,17 @@ fn k2_batch_eligible(t: blood.runner.SelectedTest, cut: Option<str>, policy: blo
         return false
     }
     match exec {
-        .Image(.X64(_), _, _) => std.os.linux() && blood.drive_core.env_text("BLOOD_DEV_JIT") != "0"
-        // On macOS, batch both cacheable cohorts (routed through the resident MAP_JIT worker in
-        // `k2_flush_native_batch` unless `BLOOD_DEV_JIT=0`) and host-effectful cohorts (via
-        // `posix_spawn`), leaving only `!cacheable && policy.jit` to `selected_native_launch`.
-        .Image(.Arm64(_), _, _) => k2_arm64_batch_eligible(std.os.macos(), tier.cacheable(), policy.jit)
+        .Image(dev_img, _, _) => if !k2_batch_allows_direct(t, policy) {
+            false
+        } else {
+            match dev_img {
+                .X64(_) => std.os.linux() && blood.drive_core.env_text("BLOOD_DEV_JIT") != "0"
+                // On macOS, batch both cacheable ARM64 cohorts (via the resident MAP_JIT worker in
+                // `k2_flush_native_batch` unless `BLOOD_DEV_JIT=0`) and host-effectful cohorts
+                // (via `posix_spawn`), leaving `!cacheable && policy.jit` to the refusal path.
+                .Arm64(_) => k2_arm64_batch_eligible(std.os.macos(), tier.cacheable(), policy.jit)
+            }
+        }
         .Binary(_, _) => true
         .Bundle(_, _, _) => false
     }
@@ -499,6 +524,46 @@ fn k2_cohort_allow_widen(frozen: bool, has_frozen_cache: bool, cold: bool, listi
 /// only their own selected picks unless `BLOOD_TEST_COHORT=1` (`force_widen`) opts in.
 fn k2_cohort_widen_package(allow_widen: bool, selected_in_pkg: u64, force_widen: bool) -> bool {
     allow_widen && (force_widen || selected_in_pkg >= K2_COHORT_WIDEN_MIN)
+}
+
+/// Default per-worker RAM cost (GiB) for [[k2_flush_native_batch]] jobserver leases, matching
+/// `TEST_JOBSERVER_GIB_PER_WORKER` in `compiler/runner/test_exec.blood`.
+priv const K2_BATCH_JOBSERVER_GIB: u64 = 1
+
+/// Per-worker RAM cost (GiB) for page-guarded or sanitizer batches (page-per-allocation heap
+/// overhead, eager guard-metadata commit on Windows, and sanitizer shadow memory).
+priv const K2_BATCH_HEAVY_JOBSERVER_GIB: u64 = 2
+
+/// Per-worker RAM budget (GiB) for a batched test based on its resolved guard and sanitizer modes.
+priv fn k2_batch_gib_per_worker(
+    guard: blood.runner.GuardMode,
+    sanitizer: compiler.Sanitizer,
+) -> u64 {
+    if guard.enabled() || sanitizer.is_enabled() {
+        K2_BATCH_HEAVY_JOBSERVER_GIB
+    } else {
+        K2_BATCH_JOBSERVER_GIB
+    }
+}
+
+/// Run `cmds` via `std.sys.run_capture_batch` under a non-blocking cross-process jobserver lease
+/// sized for `gib_per_worker` GiB/worker. Preserves the caller's `std.sys.Process` effect so
+/// non-native layers still reject before spawning, and skips opening the pool on empty batches.
+priv fn k2_run_capture_batch_leased(
+    cmds: Vec<std.sys.Command>,
+    wanted: u64,
+    gib_per_worker: u64,
+) -> Option<Vec<std.sys.BytesOutput>> needs { std.os.Libc, std.sys.Process } {
+    if cmds.len() == 0 { return .Some([]) }
+    let req = if wanted < 1 { 1 } else if cmds.len() < wanted { cmds.len() } else { wanted }
+    if !std.sys.allows_native_spawn() {
+        return (try std.sys.run_capture_batch(cmds, req)).ok()
+    }
+    let pool = blood.drive_core.jobserver_open(gib_per_worker)
+    defer blood.drive_core.jobserver_close(pool)
+    let lease = blood.drive_core.jobserver_acquire(pool, req)
+    defer blood.drive_core.jobserver_release(mut lease)
+    (try std.sys.run_capture_batch(cmds, lease.width(req))).ok()
 }
 
 fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pin: blood_core.PublishFence, mut cs: blood.query.QuerySession, cold: bool, mut h: K2TestHost, mut native_memo: Map<(str, str), blood.emit.NativeLinkSpec>, queued: Vec<K2QueuedNative>, mut r: K2Receipt, mut prof: blood.drive_core.RunProfile, mut phase: blood.drive_core.ProfileSpan) needs { std.os.Libc, std.sys.Fs, std.sys.Process } {
@@ -581,6 +646,7 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
         let program = k2_native_batch_program(rep_exec, cwd)
         let cmds: Vec<std.sys.Command> = Vec.with_capacity(group.len())
         let isolated_ok = true
+        let group_gib = K2_BATCH_JOBSERVER_GIB
         for k in 0..group.len() {
             let item = queued[group[k]]
             let v = k2_exec_validated(item.exec)
@@ -602,11 +668,11 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                 isolated_ok = false
                 break
             }
-            blood.runner.apply_selected_child_env(
-                mut cmd,
-                k2_batch_guard(item.t, h.policy),
-                blood.runner.resolved_sanitizer(item.t, h.policy),
-            )
+            let item_guard = k2_batch_guard(item.t, h.policy)
+            let item_san = blood.runner.resolved_sanitizer(item.t, h.policy)
+            let item_gib = k2_batch_gib_per_worker(item_guard, item_san)
+            if item_gib > group_gib { group_gib = item_gib }
+            blood.runner.apply_selected_child_env(mut cmd, item_guard, item_san)
             if item.t.abi.kind is .SeedRing { .. } {
                 cmd.args = k2_seed_ring_args(v.dispatch, item.t.span.start, item.t.span.count)
             }
@@ -699,7 +765,7 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                         let rem = total_t - off
                         let take = if rem < step_w { rem } else { step_w }
                         let sub_cmds: Vec<std.sys.Command> = [cmds[off + k].clone() for k in 0u64..take]
-                        let rows = (try std.sys.run_capture_batch(sub_cmds, take)).ok()
+                        let rows = k2_run_capture_batch_leased(sub_cmds, take, group_gib)
                         if rows is .Some(out_rows) && out_rows.len() == take {
                             for k in 0u64..take {
                                 let item = queued[group[off + k]]
@@ -731,7 +797,7 @@ fn k2_flush_native_batch(mut disk: blood.drive_core.Disk, owner: blood.store_v2.
                         let take = if rem < step_b { rem } else { step_b }
                         let sub_cmds: Vec<std.sys.Command> = if take == total_b { cmds.clone() } else { [cmds[boff + k].clone() for k in 0u64..take] }
                         let sub_w = if take < step_w { take } else { step_w }
-                        let rows = (try std.sys.run_capture_batch(sub_cmds, sub_w)).ok()
+                        let rows = k2_run_capture_batch_leased(sub_cmds, sub_w, group_gib)
                         if rows is .Some(out_rows) && out_rows.len() == take {
                             for k in 0u64..take {
                                 let item = queued[group[boff + k]]

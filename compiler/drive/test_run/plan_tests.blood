@@ -2828,6 +2828,407 @@ test "K2 cohort scope narrows monolith subdirs to single files while keeping sma
     assert k2_arm64_fault_step(0u64, false, false) == .StopSuffix
 }
 
+/// Helper building a minimal host-target `SelectedTest` for batch-eligibility checks.
+priv fn kp_batch_test(
+    engine: blood.runner.TestEngine,
+    tier: blood.query.TestTier,
+    abi: blood.query.TestCasePlan,
+    count: u64,
+) -> blood.runner.SelectedTest needs { std.os.Libc } {
+    let host = blood.drive_core.host_target_triple()
+    let cone = blood.query.TestConeSpec.of(
+        tier, host, blood.ingest.zero_lineage(), blood.zero_hash(),
+    )
+    blood.runner.SelectedTest {
+        name: "demo.case",
+        target: host,
+        cone,
+        abi: abi.clone(),
+        span: blood.runner.SimSpan { start: 0, count },
+        engine,
+        process: false,
+        limit_ms: 5000,
+    }
+}
+
+test "K2 batch eligibility accepts Release and Guarded binaries and width honors jobs" {
+    provide { std.os.Libc } {
+        let saved = bp_save_env(["BLOOD_DEV_CAPTURE", "BLOOD_SEED_BATCH", "BLOOD_DEV_JIT"])
+        defer { bp_restore_env(saved) }
+        bp_unsetenv("BLOOD_DEV_CAPTURE")
+        bp_unsetenv("BLOOD_SEED_BATCH")
+        bp_unsetenv("BLOOD_DEV_JIT")
+
+        let stub = blood.runner.ValidatedNativeCase {
+            test_def: blood.query.as_lineage(kp_id(1)),
+            dispatch: 0,
+        }
+        let bin_exec = K2Exec.Binary("/tmp/cohort", stub)
+        let img = blood.dev_x64.Image {
+            root: "/tmp/x64",
+            provider: blood.zero_hash(),
+            roots: .Tests([.Some(0)]),
+        }
+        let img_exec = K2Exec.Image(.X64(img), blood.emit.NativeLinkSpec {}, stub)
+        let pol = blood.runner.TestPolicy {}
+        let single = blood.query.TestCasePlan.single()
+        let seed_ring = blood.query.TestCasePlan.seeded([], false)
+
+        for tier in [blood.query.TestTier.Pure, .Sandboxed, .HostEffectful] {
+            for eng in [blood.runner.TestEngine.Native, .Release, .Guarded] {
+                let t = kp_batch_test(eng, tier, single, 1)
+                assert k2_batch_eligible(t, .None, pol, bin_exec)
+                let proc_t = blood.runner.SelectedTest { process: true, ..t }
+                assert k2_batch_eligible(proc_t, .None, pol, bin_exec)
+            }
+            for eng in [blood.runner.TestEngine.Auto, .Vm] {
+                let t = kp_batch_test(eng, tier, single, 1)
+                assert !k2_batch_eligible(t, .None, pol, bin_exec)
+            }
+        }
+
+        // Guarded, combined release+guard, and sanitizer binaries are all batch-eligible.
+        for g in [blood.runner.GuardMode.Off, .On, .Underflow] {
+            let gt = blood.runner.SelectedTest {
+                guard: g,
+                ..kp_batch_test(.Guarded, .Pure, single, 1)
+            }
+            assert k2_batch_eligible(gt, .None, pol, bin_exec)
+            let rt = blood.runner.SelectedTest {
+                release: true,
+                guard: g,
+                ..kp_batch_test(.Release, .Pure, single, 1)
+            }
+            assert k2_batch_eligible(rt, .None, pol, bin_exec)
+        }
+        for san in [compiler.Sanitizer.Address, .Thread, .Undefined] {
+            let nt = blood.runner.SelectedTest {
+                sanitizer: san,
+                ..kp_batch_test(.Native, .Pure, single, 1)
+            }
+            assert k2_batch_eligible(nt, .None, pol, bin_exec)
+            let rt = blood.runner.SelectedTest {
+                release: true,
+                sanitizer: san,
+                ..kp_batch_test(.Release, .Pure, single, 1)
+            }
+            assert k2_batch_eligible(rt, .None, pol, bin_exec)
+        }
+
+        // Seed-only cacheable SeedRing binaries batch for Release and Guarded too.
+        let seeds_pol = blood.runner.TestPolicy {
+            source: .Seeds(blood.runner.SimSpan { start: 0, count: 8 }),
+                    }
+        for eng in [blood.runner.TestEngine.Native, .Release, .Guarded] {
+            let sr = kp_batch_test(eng, .Pure, seed_ring, 8)
+            assert k2_batch_eligible(sr, .None, pol, bin_exec)
+            assert k2_batch_eligible(sr, .None, seeds_pol, bin_exec)
+            let out_pol = blood.runner.TestPolicy { output: true }
+            assert !k2_batch_eligible(sr, .None, out_pol, bin_exec)
+            let host_sr = kp_batch_test(eng, .HostEffectful, seed_ring, 8)
+            assert !k2_batch_eligible(host_sr, .None, pol, bin_exec)
+        }
+        for eng in [blood.runner.TestEngine.Auto, .Vm] {
+            let sr = kp_batch_test(eng, .Pure, seed_ring, 8)
+            assert !k2_batch_eligible(sr, .None, pol, bin_exec)
+        }
+
+        // Existing safety gates remain enforced for Release and Guarded.
+        let tape_abi = blood.query.TestCasePlan.seeded([], true)
+        let fiber_abi = blood.query.TestCasePlan { kind: .Single, uses_fibers: true }
+        let trace_pol = blood.runner.TestPolicy { trace: true }
+        for eng in [blood.runner.TestEngine.Release, .Guarded] {
+            let base = kp_batch_test(eng, .Pure, single, 1)
+            let foreign = blood.runner.SelectedTest {
+                target: "wasm32-unknown-unknown",
+                ..kp_batch_test(eng, .Pure, single, 1)
+            }
+            assert !k2_batch_eligible(foreign, .None, pol, bin_exec)
+            let taped = kp_batch_test(eng, .Pure, tape_abi, 8)
+            assert !k2_batch_eligible(taped, .None, pol, bin_exec)
+            let fibered = kp_batch_test(eng, .Pure, fiber_abi, 1)
+            assert !k2_batch_eligible(fibered, .None, pol, bin_exec)
+            assert !k2_batch_eligible(base, .Some("vm gap"), pol, bin_exec)
+            assert !k2_batch_eligible(base, .None, trace_pol, bin_exec)
+            assert !k2_batch_eligible(base, .None, seeds_pol, bin_exec)
+            let multi = kp_batch_test(eng, .Pure, single, 2)
+            assert !k2_batch_eligible(multi, .None, pol, bin_exec)
+            assert !k2_batch_eligible(base, .None, pol, img_exec)
+        }
+        let nat_san = blood.runner.SelectedTest {
+            sanitizer: .Address,
+            ..kp_batch_test(.Native, .Pure, single, 1)
+        }
+        assert !k2_batch_eligible(nat_san, .None, pol, img_exec)
+        let nat_plain = kp_batch_test(.Native, .Pure, single, 1)
+        assert k2_batch_eligible(nat_plain, .None, pol, img_exec) == std.os.linux()
+
+        blood.drive_core.host_setenv("BLOOD_DEV_CAPTURE", "1")
+        for eng in [blood.runner.TestEngine.Release, .Guarded] {
+            let t = kp_batch_test(eng, .Pure, single, 1)
+            assert !k2_batch_eligible(t, .None, pol, bin_exec)
+        }
+        bp_unsetenv("BLOOD_DEV_CAPTURE")
+        blood.drive_core.host_setenv("BLOOD_SEED_BATCH", "1")
+        for eng in [blood.runner.TestEngine.Release, .Guarded] {
+            let sr = kp_batch_test(eng, .Pure, seed_ring, 8)
+            assert !k2_batch_eligible(sr, .None, pol, bin_exec)
+        }
+
+        // Direct `.Image` dispatch stays restricted to plain `.Native` (no release/guard/san).
+        assert k2_batch_allows_direct(kp_batch_test(.Native, .Pure, single, 1), pol)
+        for eng in [blood.runner.TestEngine.Release, .Guarded, .Auto, .Vm] {
+            let t = kp_batch_test(eng, .Pure, single, 1)
+            assert !k2_batch_allows_direct(t, pol)
+        }
+        let nat_t = kp_batch_test(.Native, .Pure, single, 1)
+        assert !k2_batch_allows_direct(
+            blood.runner.SelectedTest { release: true, ..nat_t.clone() }, pol,
+        )
+        assert !k2_batch_allows_direct(
+            nat_t, blood.runner.TestPolicy { release: true },
+        )
+        assert !k2_batch_allows_direct(
+            nat_t, blood.runner.TestPolicy { engine: .Release },
+        )
+        assert !k2_batch_allows_direct(
+            blood.runner.SelectedTest { guard: .On, ..nat_t.clone() }, pol,
+        )
+        assert !k2_batch_allows_direct(
+            nat_t, blood.runner.TestPolicy { guard: .Underflow },
+        )
+        assert !k2_batch_allows_direct(
+            nat_t, blood.runner.TestPolicy { engine: .Guarded },
+        )
+        for san in [compiler.Sanitizer.Address, .Thread, .Undefined] {
+            assert !k2_batch_allows_direct(
+                blood.runner.SelectedTest {
+                    sanitizer: san,
+                    ..kp_batch_test(.Native, .Pure, single, 1)
+                },
+                pol,
+            )
+            assert !k2_batch_allows_direct(
+                nat_t, blood.runner.TestPolicy { sanitizer: san },
+            )
+        }
+
+        // Guarded and sanitizer batches budget 2 GiB/worker; plain batches stay at 1 GiB/worker.
+        assert k2_batch_gib_per_worker(.Off, .None) == 1
+        assert k2_batch_gib_per_worker(.On, .None) == 2
+        assert k2_batch_gib_per_worker(.Underflow, .None) == 2
+        for san in [compiler.Sanitizer.Address, .Thread, .Undefined] {
+            assert k2_batch_gib_per_worker(.Off, san) == 2
+            assert k2_batch_gib_per_worker(.On, san) == 2
+        }
+
+        // Empty leased batch returns without opening or creating `BLOOD_JOBSERVER`.
+        provide { std.sys.SystemFs, std.sys.SystemProcess } {
+            let js_dir = std.os.temp_dir(sse_tmp(), "k2-batch-js")?
+            defer { std.os.remove_all(js_dir) ?? () }
+            let untouched = "$js_dir/unused-pool"
+            let saved_js = bp_save_env(["BLOOD_JOBSERVER"])
+            defer { bp_restore_env(saved_js) }
+            blood.drive_core.host_setenv("BLOOD_JOBSERVER", untouched)
+            let empty = k2_run_capture_batch_leased([], 4, 2)
+            let rows = empty ?? fail NotFound {}
+            assert rows.len() == 0
+            assert !(std.sys.Fs.exists(untouched) ?? true)
+        }
+
+        // Dispatch width stays capped by jobs (including BLOOD_JOBS=1), nproc, and batch count.
+        assert k2_parallel_dispatch_width(8, 1, 8) == 1
+        assert k2_parallel_dispatch_width(16, 4, 8) == 4
+        assert k2_parallel_dispatch_width(16, 8, 3) == 3
+        assert k2_parallel_dispatch_width(4, 8, 8) == 4
+        assert k2_parallel_dispatch_width(0, 8, 8) == 1
+        assert k2_parallel_dispatch_width(8, 8, 0) == 1
+        assert k2_parallel_dispatch_width(6, 0, 8) == 6
+    }
+}
+
+/// Count `TestRun` profile records whose `detail` equals `want`.
+priv fn kp_count_test_run_detail(prof: blood.drive_core.RunProfile, want: str) -> u64 {
+    let n: u64 = 0
+    for item in prof.slow_tests {
+        if item.stage is .TestRun && item.detail == want { n += 1 }
+    }
+    n
+}
+
+test "K2 batch dispatch routes Release and Guarded cohorts through native batches" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let saved = bp_save_env([
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT", "BLOOD_DEV_BACKEND", "BLOOD_DEV_STRICT", "BLOOD_DEV_JIT",
+            "BLOOD_DEV_CAPTURE", "BLOOD_OBJ_CACHE", "BLOOD_JOBS",
+            "BLOOD_JOBSERVER", "BLOOD_JOBSERVER_SLOTS",
+        ])
+        defer { bp_restore_env(saved) }
+        for k in [
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT", "BLOOD_DEV_STRICT", "BLOOD_DEV_JIT", "BLOOD_DEV_CAPTURE",
+        ] { bp_unsetenv(k) }
+        let dir = std.os.temp_dir(sse_tmp(), "k2-batch-modes")?
+        let js_dir = "$dir/js"
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_JOBS", "2")
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER", js_dir)
+        blood.drive_core.host_setenv("BLOOD_JOBSERVER_SLOTS", "2")
+        defer { std.os.remove_all(dir) ?? () }
+        kf_seed_std(dir)?
+
+        let root = "$dir/app"
+        std.os.mkdir_all("$root/src")?
+        let pkg = std.text.join([
+            "Package {",
+            "  name: \"app\"",
+            "  version: \"0.1.0\"",
+            "  ffi: .Some { value: Ffi {",
+            "    symbols: [\"c_probe_env\"]",
+            "    common: Link { c_sources: [\"src/probe.c\"] }",
+            "  } }",
+            "}",
+        ], "\n")
+        let c_src = std.text.join([
+            "#include <stdio.h>",
+            "#include <stdlib.h>",
+            "static int is_one(const char *k) {",
+            "  const char *v = getenv(k);",
+            "  return v && v[0] == '1' && v[1] == '\\0';",
+            "}",
+            "void c_probe_env(void) {",
+            "  printf(\"g=%d s=%d u=%d\", is_one(\"BLOOD_RT_GUARD\"),",
+            "    is_one(\"BLOOD_RT_SCRUB\"), is_one(\"BLOOD_RT_GUARD_UNDERFLOW\"));",
+            "  fflush(stdout);",
+            "}",
+        ], "\n")
+        let suite = std.text.join([
+            "namespace app;",
+            "shareable extern service ProbeSys {",
+            "    fn c_probe_env() = \"c_probe_env\";",
+            "}",
+            "test \"a_pure\" { assert true }",
+            "test \"b_pure\" { assert true }",
+            "test \"c_eff\" { provide { ProbeSys } { ProbeSys.c_probe_env() } }",
+            "test \"d_eff\" { provide { ProbeSys } { ProbeSys.c_probe_env() } }",
+        ], "\n")
+        std.sys.Fs.write("$root/package.blood", std.bytes.of_str("$pkg\n"))?
+        std.sys.Fs.write("$root/src/probe.c", std.bytes.of_str("$c_src\n"))?
+        std.sys.Fs.write("$root/src/suite_tests.blood", std.bytes.of_str("$suite\n"))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(83), "")?
+        let cases: Vec<(str, bool, blood.runner.GuardMode, blood.runner.TestEngine, str)> = [
+            ("rel", true, .Off, .Release, "g=0 s=0 u=0"),
+            ("grd", false, .On, .Guarded, "g=1 s=1 u=0"),
+            ("rel-uf", true, .Underflow, .Release, "g=1 s=1 u=1"),
+        ]
+        for (tag, release, guard, want_eng, want_env) in cases {
+            let req = TestRequest { release, guard, show_output: true }
+            let inv = CliInvocation {
+                db: "$dir/db-$tag",
+                branch: "main",
+                format: .Compact,
+                cmd: .Test { req: req.clone() },
+            }
+            let lib = kf_open_std(mut disk, dir, id)?
+            let prof = blood.drive_core.RunProfile.on(64)
+            let r = k2_test_checkout(mut disk, inv, req, root, root, mut lib, id, mut prof)?
+            assert r.ok
+            assert r.executed == 4
+            assert r.passed == 4
+            assert r.refused == 0
+            assert kp_count_test_run_detail(prof, "batch 4") == 4
+            assert r.choices.len() == 4
+            assert r.choices[0].name == "app.a_pure"
+            assert r.choices[1].name == "app.b_pure"
+            assert r.choices[2].name == "app.c_eff"
+            assert r.choices[3].name == "app.d_eff"
+            for ci in 0..4 {
+                let obs = r.choices[ci].observation ?? fail NotFound {}
+                assert obs.engine == want_eng
+                assert obs.stop is .Complete
+                if ci >= 2 { assert obs.stdout.starts_with(want_env) }
+            }
+        }
+        assert std.sys.Fs.exists(js_dir) ?? false
+        let pool = blood.drive_core.jobserver_open_in(js_dir, 2)
+        defer blood.drive_core.jobserver_close(pool)
+        assert pool.active
+        let lease = blood.drive_core.jobserver_acquire(pool, 2)
+        defer blood.drive_core.jobserver_release(mut lease)
+        assert lease.active
+        assert lease.fds.len() == 2
+    }
+}
+
+test "K2 batch dispatch honors BLOOD_JOBS=1 fail-fast for Release and Guarded" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let quiet = lc_quiet()
+        defer { lc_restore(quiet) }
+        let saved = bp_save_env([
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT", "BLOOD_DEV_BACKEND", "BLOOD_DEV_STRICT", "BLOOD_DEV_JIT",
+            "BLOOD_DEV_CAPTURE", "BLOOD_OBJ_CACHE", "BLOOD_JOBS",
+        ])
+        defer { bp_restore_env(saved) }
+        for k in [
+            "BLOOD_RT_SCRUB", "BLOOD_RT_NOCACHE", "BLOOD_RT_GUARD", "BLOOD_RT_GUARD_UNDERFLOW",
+            "BLOOD_TEST_COHORT", "BLOOD_DEV_STRICT", "BLOOD_DEV_JIT", "BLOOD_DEV_CAPTURE",
+        ] { bp_unsetenv(k) }
+        blood.drive_core.host_setenv("BLOOD_DEV_BACKEND", "llvm")
+        blood.drive_core.host_setenv("BLOOD_OBJ_CACHE", "0")
+        blood.drive_core.host_setenv("BLOOD_JOBS", "1")
+
+        let dir = std.os.temp_dir(sse_tmp(), "k2-batch-ff")?
+        defer { std.os.remove_all(dir) ?? () }
+        kf_seed_std(dir)?
+
+        let ff_root = "$dir/ff_app"
+        std.os.mkdir_all("$ff_root/src")?
+        std.sys.Fs.write(
+            "$ff_root/package.blood",
+            std.bytes.of_str("Package { name: \"ff\", version: \"0.1.0\" }\n"),
+        )?
+        let ff_suite = std.text.join([
+            "namespace ff;",
+            "test \"a_fail\" { assert false }",
+            "test \"b_pass\" { assert true }",
+        ], "\n")
+        std.sys.Fs.write("$ff_root/src/suite_tests.blood", std.bytes.of_str("$ff_suite\n"))?
+
+        let disk = blood.drive_core.system_disk()
+        let id = blood.emit.BinaryIdentity.from_hash(blood.query.cd_hash(84), "")?
+        for (tag, release, guard) in [
+            ("ff-rel", true, blood.runner.GuardMode.Off),
+            ("ff-grd", false, blood.runner.GuardMode.On),
+        ] {
+            let req = TestRequest { release, guard, fail_fast: true }
+            let inv = CliInvocation {
+                db: "$dir/db-$tag",
+                branch: "main",
+                format: .Compact,
+                cmd: .Test { req: req.clone() },
+            }
+            let lib = kf_open_std(mut disk, dir, id)?
+            let prof = blood.drive_core.RunProfile.on(64)
+            let r = k2_test_checkout(mut disk, inv, req, ff_root, ff_root, mut lib, id, mut prof)?
+            assert !r.ok
+            assert r.stopped
+            assert r.executed == 1
+            assert r.failed == 1
+            assert r.refused == 0
+            assert kp_count_test_run_detail(prof, "batch 2") == 1
+            assert r.choices.len() == 2
+            assert r.choices[1].observation is .None
+        }
+    }
+}
+
 test "K2 direct closure is requested only when a direct backend is active or explicitly demanded" {
     let auto_req = TestRequest {}
     let nat_req = TestRequest { engine: .Native }
