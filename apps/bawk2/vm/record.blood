@@ -21,6 +21,13 @@ pub fn Vm.before_record_clobber(mut vm: Vm, detach_rec0: bool) fails { RuntimeEr
     }
 }
 
+/// Returns `true` when `Vm.before_record_clobber(false)` and `vm_set_field`'s
+/// eager regex-`FS` split are both no-ops for an in-bounds field mutation.
+@inline
+priv fn vm_field_clobber_ready(vm: Vm) -> bool {
+    vm.live_rec_spans == 0 && vm.streams.stdout.pending_len == 0 && !vm_fs_is_regex(vm.rec.saved_fs)
+}
+
 priv fn vm_set_rec0_bytes(mut vm: Vm, data: [u8], is_strnum: bool) fails { RuntimeError } {
     vm_sync_fs_snap(mut vm)?
     let old_fs: FsSnap = vm.rec.saved_fs
@@ -50,6 +57,31 @@ priv fn vm_finish_owned_rec(mut vm: Vm, old_fs: FsSnap, is_empty: bool, is_strnu
     vm.rec.rec0_strnum = is_strnum
     vm.rec.rec0_val = Option.None
     vm_finish_rec_replace(mut vm, old_fs)
+}
+
+@inline
+priv fn vm_mark_rec0_dirty(mut rec: RecordState) {
+    rec.rec0_dirty = true
+    rec.last_hash_val = 0u64
+    rec.rec0_strnum = false
+    rec.rec0_val = .None
+}
+
+/// Stores an already-owned non-`RecSpan` `Val` into existing 0-based field slot `fidx`
+/// and marks `$0` dirty. Caller must ensure `fidx < vm.rec.fields.len()`, satisfy
+/// `before_record_clobber(false)` and any regex-`FS` split, and clear `nf_ov` if set.
+@inline
+priv fn vm_store_field_owned(mut vm: Vm, fidx: u64, owned: Val) {
+    let fr: FieldRef = vm.rec.fields[fidx]
+    if fr.is_modified() {
+        replace_slot(mut vm.str_pool, mut vm.rec.mod_fields[fr.mod_idx().to_u64()], owned)
+    } else {
+        let midx: u32 = vm.rec.mod_fields.len().to_u32()
+        vm.rec.mod_fields.push(owned)
+        vm.rec.mod_count += 1
+        vm.rec.fields[fidx] = FieldRef.modified(midx)
+    }
+    vm_mark_rec0_dirty(mut vm.rec)
 }
 
 /// Assigns field `k` (`0` = `$0`, `1..=MAX_FIELD_INDEX`) from a non-`RecSpan` `Val` (borrows `val`).
@@ -83,19 +115,7 @@ priv fn vm_set_field(mut vm: Vm, k: u32, val: Val) fails { RuntimeError } {
     }
     let fidx: u64 = need - 1
     let copied: Val = copy_slot(mut vm.str_pool, val)
-    let fr: FieldRef = vm.rec.fields[fidx]
-    if fr.is_modified() {
-        replace_slot(mut vm.str_pool, mut vm.rec.mod_fields[fr.mod_idx().to_u64()], copied)
-    } else {
-        let midx: u32 = vm.rec.mod_fields.len().to_u32()
-        vm.rec.mod_fields.push(copied)
-        vm.rec.mod_count += 1
-        vm.rec.fields[fidx] = FieldRef.modified(midx)
-    }
-    vm.rec.rec0_dirty = true
-    vm.rec.last_hash_val = 0u64
-    vm.rec.rec0_strnum = false
-    vm.rec.rec0_val = Option.None
+    vm_store_field_owned(mut vm, fidx, copied)
     if (vm.ov_mask & 4u8) != 0u8 {
         vm_drop_opt_val(mut vm.str_pool, mut vm.nf_ov)
         vm.ov_mask = vm.ov_mask & 0xfbu8

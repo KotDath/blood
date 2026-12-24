@@ -2242,3 +2242,126 @@ test "vm: nonexistent field comparisons match uninit across fast and slow paths"
         assert e == ""
     }
 }
+
+test "vm: sub/gsub fast path on constant fields and modified-field print" {
+    for (src, inp, want) in [
+        (
+            "BEGIN { FS = \",\"; OFS = \":\" } { n = gsub(/z/, \"Q\", $$2); print n, $$0, NF }",
+            "a,b,c\n",
+            "0:a,b,c:3\n",
+        ),
+        ("{ n = gsub(/9/, \"8\", $$1); print n, ($$1 == 42) }", "042\n", "0 1\n"),
+        ("{ n = gsub(/z/, \"Q\", $$6); print n, NF, $$0 }", "a b c\n", "0 3 a b c\n"),
+        ("{ n = sub(/foo/, \"qux\", $$2); print n, $$0 }", "a foo b\n", "1 a qux b\n"),
+        ("{ n = gsub(/foo/, \"qux\", $$2); print n, $$0 }", "x foo_foo_foo y\n", "3 x qux_qux_qux y\n"),
+        ("{ n = sub(/oooo/, \"o\", $$2); print n, $$2 }", "a zoooo b\n", "1 zo\n"),
+        ("{ n = gsub(/a/, \"bb\", $$2); print n, $$0 }", "x aaa y\n", "3 x bbbbbb y\n"),
+        ("{ n = gsub(/a/, \"\", $$2); print n, \"[\" $$2 \"]\", $$0 }", "p qaqa r\n", "2 [qq] p qq r\n"),
+        ("{ n = gsub(/foo/, u, $$2); print n, \"[\" $$2 \"]\" }", "a foobar b\n", "1 [bar]\n"),
+        ("{ n = gsub(/foo/, \"[&]\", $$2); print n, $$2 }", "a foofoo b\n", "2 [foo][foo]\n"),
+        ("{ n = gsub(/foo/, \"\\\\&\", $$2); print n, $$2 }", "a foofoo b\n", "2 &&\n"),
+        ("{ r = \"q\" $$1; n = gsub(/foo/, r, $$2); print n, $$2 }", "ux foo b\n", "1 qux\n"),
+        ("{ r = sprintf(\"%c%c\", 92, 92); n = gsub(/foo/, r, $$2); print n, length($$2) }", "a foo b\n", "1 2\n"),
+        (
+            "{ n = gsub(/x/, \"\", $$2); print n, \"[\" $$2 \"]\", $$0 }",
+            "a x b\nm miss z\nq xx r\ne x f\n",
+            "1 [] a  b\n0 [miss] m miss z\n2 [] q  r\n1 [] e  f\n",
+        ),
+        (
+            "{ n = gsub(/x/, \"longer\", $$2); print n, $$2 }",
+            "a x b\nc miss d\ne xx f\ng x h\n",
+            "1 longer\n0 miss\n2 longerlonger\n1 longer\n",
+        ),
+        ("{ gsub(/a/, \"A\", $$2); gsub(/A/, \"AA\", $$2); print $$2 }", "p aaa q\n", "AAAAAA\n"),
+        ("{ gsub(/a/, \"A\", $$2); n = gsub(/A/, \"\", $$2); print n, \"[\" $$2 \"]\" }", "p aaa q\n", "3 []\n"),
+        ("{ $$2 = $$1 \"z\"; x = $$2; gsub(/a/, \"A\", $$2); print x, $$2 }", "ma b\n", "maz mAz\n"),
+        ("{ n = gsub(/foo/, $$2, $$2); print n, $$2 }", "a foo_1 b\n", "1 foo_1_1\n"),
+        ("{ $$2 = \"foo_1\"; n = gsub(/foo/, $$2, $$2); print n, $$2 }", "a b c\n", "1 foo_1_1\n"),
+        ("{ $$2 = $$1 \"_1\"; n = gsub(/foo/, $$2, $$2); print n, $$2 }", "foo b c\n", "1 foo_1_1\n"),
+        ("BEGIN { CONVFMT = \"%.2f\" } { $$2 = 1.5; gsub(/0/, \"9\", $$2); print $$2 }", "a b c\n", "1.59\n"),
+        (
+            "{ $$2 = $$1; n = gsub(/0/, \"0\", $$2); print n, ($$2 == 42), $$2; $$2 = $$1; m = gsub(/9/, \"8\", $$2); print m, ($$2 == 42), $$2 }",
+            "042 x\n",
+            "1 0 042\n0 1 042\n",
+        ),
+        (
+            "{ $$2 = u; n = gsub(/^$/, \"X\", $$2); print n, $$2; $$2 = u; m = gsub(/z/, \"X\", $$2); print m, \"[\" $$2 \"]\" }",
+            "a b c\n",
+            "1 X\n0 []\n",
+        ),
+        (
+            "BEGIN { FS = \",\"; OFS = \"|\" } { n = gsub(/^$/, \"X\", $$5); printf \"%d %d [%s]\\n\", n, NF, $$0 }",
+            "a,b\n",
+            "1 5 [a|b|||X]\n",
+        ),
+        (
+            "BEGIN { FS = \"[:,]\"; OFS = \"|\" } { n = gsub(/b/, \"B\", $$2); printf \"%d %s [%s]\\n\", n, $$4, $$0 }",
+            "a:b,c:d\n",
+            "1 d [a|B|c|d]\n",
+        ),
+        ("{ print $$2, gsub(/foo/, \"qux\", $$2), $$2 }", "a foo_1 b\n", "foo_1 1 qux_1\n"),
+        ("{ print $$0, gsub(/foo/, \"qux\", $$2), $$0 }", "a foo_1 b\n", "a foo_1 b 1 a qux_1 b\n"),
+        (
+            "{ print; gsub(/foo/, \"qux\", $$2); print $$2 }",
+            "x foo y\np fooq r\n",
+            "x foo y\nqux\np fooq r\nquxq\n",
+        ),
+        (
+            "BEGIN { OFS = \":\" } { NF = 2; gsub(/foo/, \"qux\", $$1); printf \"%d %s\\n\", NF, $$0 }",
+            "foo bar baz\n",
+            "2 qux:bar\n",
+        ),
+        (
+            "BEGIN { OFS = \":\" } { NF = \"02\"; before = NF; gsub(/foo/, \"qux\", $$1); printf \"%s %s %s\\n\", before, NF, $$0 }",
+            "foo bar baz\n",
+            "02 2 qux:bar\n",
+        ),
+        ("BEGIN { $$0 = 123; n = gsub(/2/, \"9\", $$1); print n, $$1, $$0 }", "", "1 193 193\n"),
+        ("{ $$2 = \"abc\"; print $$2 }", "x y z\n", "abc\n"),
+        ("{ $$2 = \"\"; print $$2 }", "x y z\n", "\n"),
+        ("BEGIN { OFMT = \"%.3f\" } { $$2 = 1.5; print $$2 }", "x y z\n", "1.500\n"),
+        ("BEGIN { ORS = \"!\\n\" } { $$2 = \"abc\"; print $$2 }", "x y z\n", "abc!\n"),
+        ("{ $$2 = $$1; print $$2 }", "007 x\n", "007\n"),
+    ] {
+        let (c, o, e) = vt_run_balanced(src, inp, false, false)
+        assert c == 0u8 && o == want && e is .None
+    }
+
+    let s32: str = "abcdefghijklmnopqrstuvwxyz012345"
+    let s40: str = "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+    assert s32.len == 32u64 && s40.len == 40u64
+    let (c32, o32, e32) = vt_run_balanced("{ $$2 = \"${s32}\"; print $$2 }", "x y z\n", false, false)
+    assert c32 == 0u8 && o32 == "${s32}\n" && e32 is .None
+    let (c40, o40, e40) = vt_run_balanced("{ $$2 = \"${s40}\"; print $$2 }", "x y z\n", false, false)
+    assert c40 == 0u8 && o40 == "${s40}\n" && e40 is .None
+
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    big.resize(70_000u64, 'a')
+    let inp_a: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0..3 {
+        inp_a.push_str("x ")
+        inp_a.push_bytes(big.view_of())
+        inp_a.push_str(" y\n")
+    }
+    let prog_a: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); print length($$2) }")
+    let (ca, oa, sca, ea) = vt_run_mem_chunk(prog_a.view_of(), inp_a.view_of())
+    let oa_s: str = std.text.from_utf8_lossy(oa.view_of())
+    assert ca == 0u8 && ea is .None && sca <= STR_POOL_MAX_REUSE_CAP
+    assert oa_s == "70000\n70000\n70000\n"
+
+    let inp_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    inp_b.push_str("x ")
+    inp_b.push_bytes(big.view_of())
+    inp_b.push_str(" y\n")
+    let prog_b: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); n = sub(/.+/, \"Z\", $$2); print n, $$2 }")
+    let (cb, ob, scb, eb) = vt_run_mem_chunk(prog_b.view_of(), inp_b.view_of())
+    let ob_s: str = std.text.from_utf8_lossy(ob.view_of())
+    assert cb == 0u8 && eb is .None && scb <= STR_POOL_MAX_REUSE_CAP
+    assert ob_s == "1 Z\n"
+
+    let prog_c: std.bytes.Bytes = vt_bytes("{ sub(/a/, \"b\", $$2); sub(/.+/, \"\", $$2); print \"[\" $$2 \"]\" }")
+    let (cc, oc, scc, ec) = vt_run_mem_chunk(prog_c.view_of(), inp_b.view_of())
+    let oc_s: str = std.text.from_utf8_lossy(oc.view_of())
+    assert cc == 0u8 && ec is .None && scc <= STR_POOL_MAX_REUSE_CAP
+    assert oc_s == "[]\n"
+}
