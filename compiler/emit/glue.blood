@@ -1,5 +1,5 @@
-/// Shared-glue hoisting: at shard close each typed `linkonce_odr` glue body that names nothing
-/// unit-local is emitted once, `weak_odr`, into `glue_shard_0..15`, keeping its `declare` in the
+/// Shared-glue hoisting: at shard close each typed `linkonce_odr` glue body that is not pinned
+/// inline is emitted once, `weak_odr`, into `glue_shard_0..15`, keeping its `declare` in the
 /// originating shard only when the remaining shard still references it. Its writer stated the
 /// globals it names (`used_syms`) and the named types it spells by value (`used_types`), so
 /// `ParGlueSupport` is captured by key first; a single linear scan then drops unreferenced
@@ -38,42 +38,41 @@ priv fn emit_glue_empty_support() -> ParGlueSupport { ParGlueSupport { types: []
 
 /// Extra shard-defined function linkages that pin a glue body in [[emit_glue_sym_local]].
 @derive(Copy)
-priv enum GlueLocalPin { InternalOnly, LocalThunk, InlineGlue }
+priv enum GlueLocalPin { InternalOnly, InlineGlue }
 
 /// Whether a single symbol named by a glue body pins that body to its function shard: a unit-private
-/// symbol (`@.u_<scope>_...`), an internal function, a shard-defined `Hidden` function (under
-/// `GlueLocalPin.LocalThunk`, so LLVM can inline an `alwaysinline` closure thunk beside its callee
-/// without LTO or duplicating it across caller shards), a shard-defined `AvailableExternally`
-/// function (under `GlueLocalPin.InlineGlue`, for `_drain` and other `alwaysinline` glue), or a text
-/// or storage row the shard defines rather than declares.
+/// symbol (`@.u_<scope>_...`), an internal function, a shard-defined `AvailableExternally` function
+/// (under `GlueLocalPin.InlineGlue`, for `_drain` and non-thunk `alwaysinline` glue), or a text or
+/// storage row the shard defines rather than declares.
 priv fn emit_glue_sym_local(assembly: compiler.ShardAssembly, pin: GlueLocalPin, s: str) -> bool {
     if s.starts_with("@.u_") || s.starts_with("@\".u_") { return true }
-    if assembly.fns.get_view_str(s) is Option.Some(f) && (f.linkage is compiler.IrLinkage.Internal || (pin is GlueLocalPin.LocalThunk && f.linkage is compiler.IrLinkage.Hidden) || (pin is GlueLocalPin.InlineGlue && f.linkage is compiler.IrLinkage.AvailableExternally)) { return true }
+    if assembly.fns.get_view_str(s) is .Some(f) && (f.linkage is .Internal || (pin is .InlineGlue && f.linkage is .AvailableExternally)) { return true }
     assembly.rows.contains_str(s) && !assembly.declares.contains_str(s)
 }
 
 /// The glue keys that stay inline, closed over glue that reaches them: a hoisted body never names
-/// a `linkonce_odr` copy its own shard may drop. `keep_local_thunks` controls whether
-/// `GlueLocalPin.LocalThunk` (`alwaysinline` `qfnthunk_*` closure thunks targeting shard-defined
-/// `Hidden` callees) and `GlueLocalPin.InlineGlue` (`_drain` or `alwaysinline` glue targeting
-/// shard-defined `AvailableExternally` callees) stay inline; `false` forces
-/// `GlueLocalPin.InternalOnly` for all glue. Computes the transitive closure in `O(G + E)` via a
-/// reverse-edge worklist, skipping reverse-graph allocation when zero or all glue bodies are
-/// directly pinned.
+/// a `linkonce_odr` copy its own shard may drop. When `keep_local_thunks` is `true`, every
+/// `alwaysinline` `qfnthunk_*` closure thunk stays inline in its caller shard even when its callee
+/// lives in another shard (callers only take the thunk's address, so hoisting it prevents ThinLTO
+/// from importing the thunk or its callee and keeps a thunk hop without LTO), and
+/// `GlueLocalPin.InlineGlue` pins `_drain` and other `alwaysinline` glue targeting shard-defined
+/// `AvailableExternally` callees; `false` pins only unit-local references (`InternalOnly`).
+/// Computes the transitive closure in `O(G + E)` via a reverse-edge worklist, skipping
+/// reverse-graph allocation when zero or all glue bodies are directly pinned.
 priv fn emit_glue_inline_keys(assembly: compiler.ShardAssembly, keep_local_thunks: bool) -> Set<str> {
     let g: u64 = assembly.glue.len()
     if g == 0u64 { return Set.new<str>() }
     let vals = assembly.glue.values_view()
     let work: Vec<u64> = []
     for i in 0..g {
-        let pin: GlueLocalPin = if !keep_local_thunks {
-            GlueLocalPin.InternalOnly
-        } else if vals[i].sym.starts_with("qfnthunk_") && vals[i].attrs.starts_with("alwaysinline") {
-            GlueLocalPin.LocalThunk
-        } else if vals[i].sym.ends_with("_drain") || vals[i].attrs.starts_with("alwaysinline") {
-            GlueLocalPin.InlineGlue
+        if keep_local_thunks && vals[i].sym.starts_with("qfnthunk_") && vals[i].attrs.starts_with("alwaysinline") {
+            work.push(i)
+            continue
+        }
+        let pin: GlueLocalPin = if keep_local_thunks && (vals[i].sym.ends_with("_drain") || vals[i].attrs.starts_with("alwaysinline")) {
+            .InlineGlue
         } else {
-            GlueLocalPin.InternalOnly
+            .InternalOnly
         }
         for s in vals[i].used_syms {
             if emit_glue_sym_local(assembly, pin, s) {
@@ -399,21 +398,20 @@ priv fn emit_glue_plan_prune(assembly: compiler.ShardAssembly, defs: Vec<compile
     (drop_types, keep_syms)
 }
 
-/// Hoist every glue body `assembly` holds that names nothing unit-local, dropping its comdat
+/// Hoist every glue body `assembly` holds that is not pinned inline, dropping its comdat
 /// record and leaving its `declare` only when the remaining shard still references it; unreferenced
 /// nominal and hoisted-glue typedefs are pruned from `assembly` after `ParGlueSupport` is captured.
 /// `glue_shard_*` holds the one real `weak_odr` body, whatever its inline attribute
-/// (`alwaysinline`, `inlinehint` or `noinline`), except pinned glue kept inline (including
-/// `alwaysinline` `qfnthunk_*` closure thunks referencing a shard-defined `Hidden` callee and
-/// `_drain` or `alwaysinline` glue referencing a shard-defined `AvailableExternally` callee). Defs
-/// come back sorted by symbol, with the declarations,
-/// typedefs and attribute groups they reach.
+/// (`alwaysinline`, `inlinehint` or `noinline`), except pinned glue kept inline (including all
+/// `alwaysinline` `qfnthunk_*` closure thunks and `_drain` or other `alwaysinline` glue referencing
+/// a shard-defined `AvailableExternally` callee). Defs come back sorted by symbol, with the
+/// declarations, typedefs and attribute groups they reach.
 priv fn emit_extract_shard_glue(mut assembly: compiler.ShardAssembly) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {
     emit_extract_shard_glue_with(mut assembly, true, true)
 }
 
 /// Like [[emit_extract_shard_glue]], but passes `keep_local_thunks = false` (also hoisting
-/// `LocalThunk` and `InlineGlue` bodies pinned only by shard-defined `Hidden` or
+/// `alwaysinline` `qfnthunk_*` closure thunks and `InlineGlue` bodies pinned only by shard-defined
 /// `AvailableExternally` callees) and skips pruning `assembly` or reinserting removed `declare`
 /// rows (used when no LLVM IR shard survives, as in native dev lowering).
 priv fn emit_extract_shard_glue_all(mut assembly: compiler.ShardAssembly) -> (Vec<compiler.IrGlueDef>, ParGlueSupport) {

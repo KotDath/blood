@@ -535,47 +535,81 @@ priv fn egl_mk_thunk(sym: str, attrs: str, target: str) -> compiler.IrGlueDef {
     )
 }
 
-test "alwaysinline closure thunk stays inline only in the shard owning its Hidden callee" {
+test "alwaysinline closure thunk stays inline in every caller shard and hoists under extract_all" {
     provide { std.os.Libc } {
         let cc = compiler.ir_judge_cc()
         assert cc != ""
         let fdef_hid = compiler.IrFnDef {
-            sym: "@egl_cl_hid", linkage: compiler.IrLinkage.Hidden, ret: "i8", params: "i64 %x", decl_params: "i64",
+            sym: "@egl_cl_hid", linkage: .Hidden, ret: "i8", params: "i64 %x", decl_params: "i64",
             attrs: "", decl_attrs: "", dbg: "", allocas: [], body: "  ret i8 0\n}\n", looped: false,
         }
-        let decl_hid = compiler.ir_fn_decl(fdef_hid.clone())
+        let decl_hid = compiler.ir_fn_decl(fdef_hid)
         let sh = compiler.ShardAssembly {}
         compiler.shard_add_row(mut sh, compiler.fn_def_row(fdef_hid))?
         compiler.shard_add_row(mut sh, compiler.decl_row("@egl_cl_ext", "declare hidden fastcc i8 @egl_cl_ext(i64) #0"))?
+        compiler.shard_add_row(mut sh, compiler.named_row("%S_ext_thunk", "%S_ext_thunk = type { i64 }"))?
+        compiler.shard_add_row(mut sh, compiler.named_row("%S_dead_thunk", "%S_dead_thunk = type { i64 }"))?
+        let scratch_thunk = compiler.ir_glue_def(
+            compiler.IrGlueHead { sym: "qfnthunk_ext_scratch_ai", fastcc: true, ret: "i8", params: [egl_param("i64", "%x"), egl_param("ptr", "%env")], attrs: "alwaysinline " },
+            "entry:\n  %s = alloca %S_ext_thunk, align 8\n  %r = call fastcc i8 @egl_cl_ext(i64 %x)\n  ret i8 %r\n}\n",
+            true, ["@egl_cl_ext"], ["%S_ext_thunk"],
+        )
+        let noinline_thunk = compiler.ir_glue_def(
+            compiler.IrGlueHead { sym: "qfnthunk_ext_noinl", fastcc: true, ret: "i8", params: [egl_param("i64", "%x"), egl_param("ptr", "%env")], attrs: "noinline " },
+            "entry:\n  %s = alloca %S_dead_thunk, align 8\n  %r = call fastcc i8 @egl_cl_ext(i64 %x)\n  ret i8 %r\n}\n",
+            true, ["@egl_cl_ext"], ["%S_dead_thunk"],
+        )
         compiler.shard_add_row(mut sh, compiler.glue_def_row(egl_mk_thunk("qfnthunk_local_ai", "alwaysinline ", "@egl_cl_hid")))?
-        compiler.shard_add_row(mut sh, compiler.glue_def_row(egl_mk_thunk("qfnthunk_local_pkt", "", "@egl_cl_hid")))?
         compiler.shard_add_row(mut sh, compiler.glue_def_row(egl_mk_thunk("qfnthunk_ext_ai", "alwaysinline ", "@egl_cl_ext")))?
+        compiler.shard_add_row(mut sh, compiler.glue_def_row(move scratch_thunk))?
+        compiler.shard_add_row(mut sh, compiler.glue_def_row(egl_mk_thunk("qfnthunk_local_pkt", "", "@egl_cl_hid")))?
+        compiler.shard_add_row(mut sh, compiler.glue_def_row(move noinline_thunk))?
         compiler.shard_add_row(mut sh, compiler.glue_def_row(egl_mk_thunk("egl_non_thunk_ai", "alwaysinline ", "@egl_cl_hid")))?
 
         let (defs, sup) = emit_extract_shard_glue(mut sh)
-        assert sh.definitions.contains("@qfnthunk_local_ai")
+        for sym in ["@qfnthunk_local_ai", "@qfnthunk_ext_ai", "@qfnthunk_ext_scratch_ai"] {
+            assert sh.definitions.contains(sym) && !sh.declares.contains(sym)
+        }
+        assert sh.rows.contains("%S_ext_thunk") && !sh.rows.contains("%S_dead_thunk")
         assert defs.len() == 3u64
-        for sym in ["@qfnthunk_local_pkt", "@qfnthunk_ext_ai", "@egl_non_thunk_ai"] {
+        for sym in ["@qfnthunk_local_pkt", "@qfnthunk_ext_noinl", "@egl_non_thunk_ai"] {
             assert !sh.definitions.contains(sym) && !sh.declares.contains(sym)
         }
         let sh_ir = compiler.shard_finish(sh, compiler.ShardConfig { target: "x86_64-unknown-linux-gnu" })?
         assert sh_ir.contains("define linkonce_odr hidden fastcc i8 @qfnthunk_local_ai(")
+        assert sh_ir.contains("define linkonce_odr hidden fastcc i8 @qfnthunk_ext_ai(")
+        assert sh_ir.contains("define linkonce_odr hidden fastcc i8 @qfnthunk_ext_scratch_ai(")
 
-        // A second shard that only declares `@egl_cl_hid` still hoists `qfnthunk_local_ai`.
+        // A second shard that only declares `@egl_cl_hid` also keeps the thunk inline for ThinLTO.
         let sh_b = compiler.ShardAssembly {}
-        compiler.shard_add_row(mut sh_b, compiler.decl_row("@egl_cl_hid", decl_hid))?
+        compiler.shard_add_row(mut sh_b, compiler.decl_row("@egl_cl_hid", decl_hid.clone()))?
         compiler.shard_add_row(mut sh_b, compiler.glue_def_row(egl_mk_thunk("qfnthunk_local_ai", "alwaysinline ", "@egl_cl_hid")))?
-        let (defs_b, sup_b) = emit_extract_shard_glue(mut sh_b)
-        assert defs_b.len() == 1u64 && !sh_b.definitions.contains("@qfnthunk_local_ai") && !sh_b.declares.contains("@qfnthunk_local_ai")
+        let (defs_b, _) = emit_extract_shard_glue(mut sh_b)
+        assert defs_b.len() == 0u64 && sh_b.definitions.contains("@qfnthunk_local_ai") && !sh_b.declares.contains("@qfnthunk_local_ai")
+        let sh_b_ir = compiler.shard_finish(sh_b, compiler.ShardConfig { target: "x86_64-unknown-linux-gnu" })?
+        assert sh_b_ir.contains("define linkonce_odr hidden fastcc i8 @qfnthunk_local_ai(")
+
+        // Native dev lowering drops the LLVM shard, so `emit_extract_shard_glue_all` still hoists it.
+        let sh_c = compiler.ShardAssembly {}
+        compiler.shard_add_row(mut sh_c, compiler.decl_row("@egl_cl_hid", decl_hid))?
+        compiler.shard_add_row(mut sh_c, compiler.glue_def_row(egl_mk_thunk("qfnthunk_local_ai", "alwaysinline ", "@egl_cl_hid")))?
+        let (defs_c, sup_c) = emit_extract_shard_glue_all(mut sh_c)
+        assert defs_c.len() == 1u64 && !sh_c.definitions.contains("@qfnthunk_local_ai") && !sh_c.declares.contains("@qfnthunk_local_ai")
         let pool = GluePool {}
         emit_record_glue_pool(mut pool, defs, sup)?
-        emit_record_glue_pool(mut pool, defs_b, sup_b)?
+        emit_record_glue_pool(mut pool, defs_c, sup_c)?
         assert pool.defs.contains("qfnthunk_local_ai")
+        assert pool.defs.contains("qfnthunk_ext_noinl")
+        assert !pool.defs.contains("qfnthunk_ext_ai")
 
-        let glue_unit = emit_assemble_one_glue_shard(0u32, defs_b, pool.types, pool.decls, pool.attrs, "x86_64-unknown-linux-gnu", egl_emitter()?)?
+        let glue_unit = emit_assemble_one_glue_shard(0u32, defs_c, pool.types, pool.decls, pool.attrs, "x86_64-unknown-linux-gnu", egl_emitter()?)?
         assert glue_unit.ir.contains("define weak_odr hidden fastcc i8 @qfnthunk_local_ai(")
+        let hoisted_unit = emit_assemble_one_glue_shard(1u32, defs, pool.types, pool.decls, pool.attrs, "x86_64-unknown-linux-gnu", egl_emitter()?)?
+        assert hoisted_unit.ir.contains("define weak_odr hidden fastcc i8 @qfnthunk_ext_noinl(")
         compiler.ir_judge(cc, "egl_qfnthunk_shard", sh_ir)?
+        compiler.ir_judge(cc, "egl_qfnthunk_shard_b", sh_b_ir)?
         compiler.ir_judge(cc, "egl_qfnthunk_glue", glue_unit.ir)?
+        compiler.ir_judge(cc, "egl_qfnthunk_hoisted", hoisted_unit.ir)?
     }
 }
 
