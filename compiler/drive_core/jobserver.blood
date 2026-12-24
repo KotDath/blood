@@ -26,7 +26,7 @@
 ///   effective cores (clamped by Linux cgroup v2 `cpu.max`) and available memory (Linux
 ///   `/proc/meminfo` `MemAvailable` and cgroup v2 `min(memory.max, memory.high) -
 ///   (memory.current - inactive_file)` — `memory.swap.max` is parsed separately without
-///   capping or adding to RAM — falling back to [[host_ram_gib]]).
+///   capping or adding to RAM — falling back to physical host RAM).
 /// - Determinism: slot indices only bound how many workers execute concurrently; callers always
 ///   reassemble outputs and diagnostics in deterministic plan order.
 namespace blood.drive_core;
