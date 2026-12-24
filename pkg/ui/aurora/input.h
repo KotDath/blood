@@ -30,8 +30,18 @@ typedef struct {
     int32_t finger, tx, ty, px, py;
     int32_t start_x, start_y, last_y;
     bool pending_tap, scrolling;
+    uint64_t motion_ns, coast_ns;
+    float velocity, zoom, pinch_distance, pinch_zoom;
+    bool pinching, paired;
+    int32_t second, panel_y, panel_h;
+    int transform, surface_w, surface_h;
+    float x1, y1, x2, y2;
+    void (*viewport)(void *);
+    void *owner;
 } AuroraInput;
 
+void input_reset(AuroraInput *in);
+void input_panel(AuroraInput *in, int y, int h);
 void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id, uint32_t version);
 void keyboard_repeat(AuroraInput *in, uint64_t now);
 void keyboard_bind(AuroraInput *in, struct wl_seat *seat, bool available);

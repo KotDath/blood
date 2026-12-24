@@ -2,7 +2,7 @@ Name: @id@
 Version: @version@
 Release: @release@
 Summary: @title@
-License: MIT AND FTL
+License: MIT AND FTL@emoji_license@
 URL: https://github.com/KotDath/blood
 
 %description
@@ -14,6 +14,7 @@ install -Dm644 %{_sourcedir}/%{name}.desktop %{buildroot}%{_datadir}/application
 for file in LICENSE FTL.TXT HarfBuzz.txt xkbcommon.txt; do
     install -Dm644 %{_sourcedir}/$file %{buildroot}%{_datadir}/%{name}/$file
 done
+@emoji_install@
 for size in 86 108 128 172; do
     install -Dm644 %{_sourcedir}/$size.png %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/%{name}.png
 done

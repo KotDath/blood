@@ -22,7 +22,8 @@ bool aurora_canvas_draw(const AuroraQuads *q, const TriInst *tris, size_t nt,
                         size_t nc, float width, float height, float scale);
 
 typedef struct AuroraText AuroraText;
-AuroraText *aurora_text_init(void);
+AuroraText *aurora_text_init(const AuroraQuads *renderer);
+unsigned aurora_evict_icon(AuroraText *t,const uint8_t *key,size_t len);
 void aurora_text_destroy(AuroraText *t);
 struct UiText *aurora_fonts(AuroraText *t);
 bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,

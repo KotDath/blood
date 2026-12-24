@@ -190,7 +190,14 @@ priv fn catalog(s: App, mut v: ui.View<Msg>) {
 priv fn draw(s: App, mut v: ui.View<Msg>) {
     let pad = v.style(ui.Style { pad: ui.Insets.all(14.0) })
     v.col("root", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 10.0 }) { v =>
-        label(mut v, "title", "Workout Blood", 24.0, 0xffffffu32)
+        v.row("header", row()) { v =>
+            label(mut v, "title", "Workout Blood", 24.0, 0xffffffu32)
+            if s.tab == .Exercises {
+                v.icon("folder", "folder", ui.Size { w: 30.0, h: 30.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+            } else {
+                v.icon("activity", "🔥", ui.Size { w: 30.0, h: 30.0 }, ui.IconSpec { kind: .Emoji, tint: .Native { alpha: 1.0 } })
+            }
+        }
         v.row("tabs", row()) { v =>
             button(mut v, "train", "Train", .Go { tab: .Train }, s.tab == .Train)
             button(mut v, "history", "History", .Go { tab: .History }, s.tab == .History)

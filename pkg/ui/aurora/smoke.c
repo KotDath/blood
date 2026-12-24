@@ -1,5 +1,6 @@
 // Exercise the same renderer on a Mesa pbuffer or an Aurora Wayland surface.
 #include "gles.h"
+#include <time.h>
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <wayland-client.h>
@@ -31,8 +32,10 @@ typedef struct {
     int width, height;
 #ifdef AURORA_APP
     AuroraInput input;
+    struct wl_output *output;
+    int output_transform;
     AuroraClipboard clipboard;
-    float zoom;
+    bool responsive;
     float requested_width, requested_height;
     bool hidden, light;
     bool showcase, offscreen, readback;
@@ -52,15 +55,23 @@ typedef struct {
 #endif
 } Window;
 
+#ifdef AURORA_APP
+static const struct wl_output_listener output_events;
+#endif
+
 static void global(void *data, struct wl_registry *reg, uint32_t id,
                    const char *name, uint32_t version) {
     (void)version;
     Window *w = data;
     if (!strcmp(name, "wl_compositor") && !w->compositor)
-        w->compositor = wl_registry_bind(reg, id, &wl_compositor_interface, 1);
+        w->compositor = wl_registry_bind(reg, id, &wl_compositor_interface, version>=2 ? 2 : 1);
     if (!strcmp(name, "wl_shell") && !w->shell)
         w->shell = wl_registry_bind(reg, id, &wl_shell_interface, 1);
 #ifdef AURORA_APP
+    if (!w->scripted && !strcmp(name,"wl_output") && !w->output && version>=2) {
+        w->output=wl_registry_bind(reg,id,&wl_output_interface,2);
+        if (w->output) wl_output_add_listener(w->output,&output_events,w);
+    }
     if (!w->scripted && !strcmp(name, "wl_seat") && !w->input.seat)
         input_bind(&w->input, reg, id, version);
     if (!w->scripted && !strcmp(name, "wl_data_device_manager") && !w->clipboard.manager)
@@ -82,14 +93,21 @@ static void ping(void *data, struct wl_shell_surface *role, uint32_t serial) {
 }
 
 #ifdef AURORA_APP
-static void resize_scene(Window *w) {
+static int visible_height(const Window *w) {
+    int y=w->input.panel_y,h=w->input.panel_h;
+    if (h>0 && y>0 && y<w->height && h>=w->height-y-1) return y;
+    return w->height;
+}
+
+static void resize_scene(void *owner) {
+    Window *w=owner;
     float short_side=fminf(w->width,w->height);
-    w->input.scale=w->scripted ? 2.f : fminf(3.f,fmaxf(1.f,short_side/360.f))*w->zoom;
-    if (w->requested_width && w->requested_height)
-        w->input.scale=fminf(w->input.scale,fminf(w->width/w->requested_width,w->height/w->requested_height)*w->zoom);
+    w->input.scale=w->scripted ? 2.f : fminf(3.f,fmaxf(1.f,short_side/360.f))*w->input.zoom;
+    if (!w->responsive && w->requested_width && w->requested_height)
+        w->input.scale=fminf(w->input.scale,fminf(w->width/w->requested_width,w->height/w->requested_height)*w->input.zoom);
     if (w->text) ui_text_set_scale(aurora_fonts(w->text),w->input.scale);
     if (w->opened) input_push(&w->input,2,lroundf(w->width*16.f/w->input.scale),
-                                         lroundf(w->height*16.f/w->input.scale));
+                                         lroundf(visible_height(w)*16.f/w->input.scale));
 }
 #endif
 
@@ -97,7 +115,17 @@ static void configure(void *data, struct wl_shell_surface *role, uint32_t edges,
                       int32_t width, int32_t height) {
     (void)role; (void)edges;
     Window *w = data;
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0 || width>32768 || height>32768) return;
+#ifdef AURORA_APP
+    w->input.surface_w=width;
+    w->input.surface_h=height;
+    if (w->input.transform&1) { int tmp=width; width=height; height=tmp; }
+    if (width!=w->width || height!=w->height) {
+        if (w->input.touching || w->input.pressed) input_push(&w->input,12,0,0);
+        input_reset(&w->input);
+        w->input.panel_y=w->input.panel_h=0;
+    }
+#endif
     w->width = width;
     w->height = height;
     if (w->window) {
@@ -113,12 +141,38 @@ static void popup_done(void *data, struct wl_shell_surface *role) {
 }
 
 #ifdef AURORA_APP
+static void geometry(void *data, struct wl_output *o, int x,int y,int pw,int ph,int sub,
+                     const char *make,const char *model,int transform) {
+    (void)o;(void)x;(void)y;(void)pw;(void)ph;(void)sub;(void)make;(void)model;
+    if (transform>=0 && transform<=3) ((Window *)data)->output_transform=transform;
+}
+static void output_done(void *data,struct wl_output *o) {
+    (void)o;
+    Window *w=data;
+    AuroraInput *in=&w->input;
+    if (!w->surface || wl_proxy_get_version((struct wl_proxy *)w->surface)<2 ||
+        in->transform==w->output_transform) return;
+    if (in->touching || in->pressed) input_push(in,12,0,0);
+    input_reset(in);
+    in->panel_y=in->panel_h=0;
+    in->transform=w->output_transform;
+    wl_surface_set_buffer_transform(w->surface,in->transform);
+    configure(w,w->role,0,in->surface_w,in->surface_h);
+}
+static void output_mode(void *d,struct wl_output *o,uint32_t f,int w,int h,int hz) {
+    (void)d;(void)o;(void)f;(void)w;(void)h;(void)hz;
+}
+static void output_scale(void *d,struct wl_output *o,int n) { (void)d;(void)o;(void)n; }
+static const struct wl_output_listener output_events={
+    .geometry=geometry,.mode=output_mode,.done=output_done,.scale=output_scale
+};
+
 static void visibility(void *data, struct qt_extended_surface *surface, int32_t state) {
     (void)surface;
     Window *w = data;
     w->hidden=state==0 || state==3;
     if (w->hidden) w->input.repeat_at=0;
-    if (w->hidden) w->input.touching=w->input.pressed=false;
+    if (w->hidden) input_reset(&w->input);
     input_push(&w->input, w->hidden ? 12 : 13, 0, 0);
     if (!w->hidden && w->opened) resize_scene(w);
 }
@@ -144,6 +198,9 @@ static bool open_window(Window *w) {
     if (!w->surface) return false;
 #ifdef AURORA_APP
     w->input.surface = w->surface;
+    w->input.surface_w=w->width;
+    w->input.surface_h=w->height;
+    output_done(w,w->output);
     ime_open(&w->input);
     clipboard_open(&w->clipboard,w->input.seat);
 #endif
@@ -171,6 +228,7 @@ static void close_window(Window *w) {
 #ifdef AURORA_APP
     clipboard_close(&w->clipboard);
     input_close(&w->input);
+    if (w->output) wl_output_destroy(w->output);
     if (w->extended) qt_extended_surface_destroy(w->extended);
     if (w->extension) qt_surface_extension_destroy(w->extension);
 #endif
@@ -186,6 +244,7 @@ static void close_window(Window *w) {
 #ifdef AURORA_APP
 extern uint8_t AURORA_ENTRY(float width, float height);
 static _Thread_local Window *active;
+static bool live_host(uint64_t h);
 static const char sample[] = "Привет";
 
 uint64_t blood_ui_capabilities(void) {
@@ -212,7 +271,9 @@ uint64_t blood_ui_haptic(uint64_t h,uint64_t k) { (void)h;(void)k;return 0; }
 uint64_t blood_ui_set_screen_share_private(uint64_t h,uint64_t v) { (void)h;(void)v;return 0; }
 uint64_t blood_ui_set_dock_icon_visible(uint64_t h,uint64_t v) { (void)h;(void)v;return 0; }
 uint64_t blood_ui_set_glass(uint64_t h,const GlassKnobs *k,uint64_t n) { (void)h;(void)k;(void)n;return 0; }
-uint64_t blood_ui_evict_icon(uint64_t h,const uint8_t *k,uint64_t n) { (void)h;(void)k;(void)n;return 0; }
+uint64_t blood_ui_evict_icon(uint64_t h,const uint8_t *k,uint64_t n) {
+    return live_host(h) ? aurora_evict_icon(active->text,k,n) : 0;
+}
 
 static bool begin_offscreen(Window *w,int width,int height) {
     if (!w->fbo) glGenFramebuffers(1,&w->fbo);
@@ -257,11 +318,11 @@ uint64_t blood_ui_read_pixels(uint64_t host,uint8_t *dst,uint64_t len) {
 uint64_t blood_ui_set_ui_scale(uint64_t host,uint64_t milli) {
     Window *w=(Window *)(uintptr_t)host;
     if (!w || milli<750 || milli>1600) return 0;
-    w->zoom=milli/1000.f;
+    w->input.zoom=milli/1000.f;
     resize_scene(w);
     return 1;
 }
-float blood_ui_ui_scale(uint64_t host) { return ((Window *)(uintptr_t)host)->zoom; }
+float blood_ui_ui_scale(uint64_t host) { return ((Window *)(uintptr_t)host)->input.zoom; }
 uint64_t blood_ui_image(uint64_t host,uint64_t id,const uint8_t *rgba,uint64_t len,uint64_t width,uint64_t height) {
     return aurora_image_upload(((Window *)(uintptr_t)host)->renderer,id,rgba,len,width,height);
 }
@@ -296,6 +357,7 @@ void blood_ui_set_logical_size(uint64_t h,uint32_t width,uint32_t height) {
     if (!live_host(h) || !width || !height || width>16384 || height>16384) return;
     active->requested_width=width;
     active->requested_height=height;
+    active->responsive=false;
     resize_scene(active);
 }
 
@@ -303,7 +365,9 @@ uint64_t blood_ui_window_display(uint64_t h,DisplayMetrics *out,uint64_t cap) {
     if (!live_host(h) || !out || !cap) return 0;
     float scale=active->input.scale;
     blood_f32x4 frame={0,0,active->width/scale,active->height/scale};
-    *out=(DisplayMetrics){.frame=frame,.visible=frame,.scale=scale,
+    blood_f32x4 visible=frame;
+    visible[3]=visible_height(active)/scale;
+    *out=(DisplayMetrics){.frame=frame,.visible=visible,.scale=scale,
                           .flags=UI_DISPLAY_IS_PRIMARY|UI_DISPLAY_TOP_LEFT_ORIGIN};
     return 1;
 }
@@ -316,6 +380,8 @@ uint64_t blood_ui_display_at_pointer(uint64_t h,DisplayMetrics *out,uint64_t cap
 uint64_t blood_ui_open(uint64_t width, uint64_t height, const uint8_t *title, uint64_t len, uint64_t kind) {
     if (!active || active->opened || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD) return 0;
     if (!width || !height || width>16384 || height>16384) return 0;
+    active->responsive=fabsf(width-active->width/active->input.scale)<1.f &&
+                       fabsf(height-active->height/active->input.scale)<1.f;
     active->requested_width=width;
     active->requested_height=height;
     resize_scene(active);
@@ -375,8 +441,16 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const ImeCursor *c, uint64_t cou
     Window *w=(Window *)(uintptr_t)host;
     if (!c || !count) return 0;
     float scale=w->input.scale;
-    if (w->input.ime && c->active)
-        zwp_text_input_v2_set_cursor_rectangle(w->input.ime,c->x*scale,c->y*scale,c->w*scale,c->h*scale);
+    if (w->input.ime && c->active) {
+        int x=c->x*scale,y=c->y*scale,a=fmaxf(1,c->w*scale),b=fmaxf(1,c->h*scale);
+        int sw=w->input.surface_w,sh=w->input.surface_h;
+        switch (w->input.transform) {
+            case 1: zwp_text_input_v2_set_cursor_rectangle(w->input.ime,y,sh-x-a,b,a); break;
+            case 2: zwp_text_input_v2_set_cursor_rectangle(w->input.ime,sw-x-a,sh-y-b,a,b); break;
+            case 3: zwp_text_input_v2_set_cursor_rectangle(w->input.ime,sw-y-b,x,b,a); break;
+            default: zwp_text_input_v2_set_cursor_rectangle(w->input.ime,x,y,a,b);
+        }
+    }
     if (!c->active || !w->input.focused) ime_update(&w->input,c->active,NULL,0,0,0);
     return 1;
 }
@@ -614,6 +688,11 @@ static bool frame(AuroraQuads *q, int width, int height) {
         !aurora_images_draw(q,&ext,1,NULL,0,width,height,1) || !pixel(16,16,height,255,0) ||
         !aurora_quads_draw(q,&glass,1,NULL,0,width,height,1)) return false;
     glClear(GL_COLOR_BUFFER_BIT);
+    QuadInst clipped={.rect={0,0,32,32},.flags=32};
+    memcpy(&clipped.fill,lime,sizeof lime);
+    if (!aurora_quads_draw(q,&clipped,1,&mask,1,width,height,1) ||
+        !pixel(10,20,height,0,255) || !pixel(4,20,height,0,0)) return false;
+    glClear(GL_COLOR_BUFFER_BIT);
     memcpy(&img.tint,white,sizeof white);
     img.image=aurora_image_upload(q,0,texel,4,1,1);
     return aurora_quads_draw(q, NULL, 0, NULL, 0, width, height, 1) &&
@@ -639,7 +718,8 @@ int main(int argc, char **argv) {
 #ifdef AURORA_APP
     bool live = argc == 1 || (argc == 2 && !strcmp(argv[1], "--wayland-test"));
     if (!live && (argc != 2 || strcmp(argv[1], "--test"))) return 2;
-    Window w = {.width = 720, .height = 1600, .scripted = argc == 2, .zoom=1, .input.scale=2};
+    Window w = {.width = 720, .height = 1600, .scripted = argc == 2, .input.scale=2,
+                .input.zoom=1, .input.owner=&w, .input.viewport=resize_scene};
 #ifdef AURORA_SHOWCASE
     w.showcase=true;
 #endif
@@ -651,7 +731,8 @@ int main(int argc, char **argv) {
 #endif
 #else
     bool live = argc == 2 && !strcmp(argv[1], "--wayland");
-    if (argc != 1 && !live) return 2;
+    bool bench = argc == 2 && !strcmp(argv[1], "--bench");
+    if (argc != 1 && !live && !bench) return 2;
     Window w = {.width = 128, .height = 128};
 #endif
     EGLDisplay d = EGL_NO_DISPLAY;
@@ -695,7 +776,7 @@ int main(int argc, char **argv) {
     CHECK(aurora_quads_init(&q));
 #ifdef AURORA_APP
     w.renderer = &q;
-    w.text = aurora_text_init();
+    w.text = aurora_text_init(w.renderer);
     CHECK(w.text);
     resize_scene(&w);
     active=&w;
@@ -718,6 +799,25 @@ int main(int argc, char **argv) {
         printf("PASS %s: %u frames\n",AURORA_APP_ID,w.frames);
     }
 #else
+    if (bench) {
+        QuadInst tiles[256]={0};
+        const uint16_t white[]={0x3c00,0x3c00,0x3c00,0x3c00};
+        for (int i=0;i<256;i++) {
+            tiles[i].rect=(blood_f32x4){(i%16)*8,(i/16)*8,7,7};
+            memcpy(&tiles[i].fill,white,sizeof white);
+        }
+        glViewport(0,0,128,128);
+        for (int round=0;round<4;round++) {
+            struct timespec begin,end;
+            clock_gettime(CLOCK_MONOTONIC,&begin);
+            for (int i=0;i<500;i++)
+                CHECK(aurora_quads_draw(&q,tiles,256,NULL,0,128,128,1));
+            glFinish();
+            clock_gettime(CLOCK_MONOTONIC,&end);
+            if (round) printf("256 plain quads: %.2f us/batch\n",
+                ((end.tv_sec-begin.tv_sec)*1e6+(end.tv_nsec-begin.tv_nsec)/1e3)/500);
+        }
+    }
     for (int i = 0; i < (live ? 3 : 1); ++i) {
         CHECK(frame(&q, w.width, w.height));
         if (live) {

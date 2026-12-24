@@ -8,6 +8,7 @@
 #include "../ui_host_abi.h"
 #include "../ui_clips.h"
 #include "../ui_icons.h"
+#include "icons.h"
 #include <math.h>
 #endif
 
@@ -510,10 +511,11 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
     if (!items || count > INT_MAX || count > PTRDIFF_MAX / sizeof *items ||
         !(width_pt > 0 && height_pt > 0 && scale > 0)) return false;
     // Fail the whole batch before drawing if it needs another shader.
-    bool frost=false;
+    bool frost=false,indexed=false;
     for (size_t i = 0; i < count; ++i) {
         const QuadInst *item = &items[i];
         frost |= (item->flags&16u)!=0;
+        indexed |= (item->flags&32u)!=0;
         if (item->kind > 5 || (item->flags & 0x8au) ||
             ((item->flags & 32u) && (!clips || (item->flags >> 16) >= clip_count))) {
             fprintf(stderr, "unsupported quad %zu: kind=%u flags=%#x\n", i, item->kind, item->flags);
@@ -531,18 +533,26 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
         glCopyTexImage2D(GL_TEXTURE_2D,0,encoding==GL_SRGB?GL_SRGB8_ALPHA8:GL_RGBA8,
                          viewport[0],viewport[1],viewport[2],viewport[3],0);
     }
-    glBindBuffer(GL_ARRAY_BUFFER, q->clips);
-    glBufferData(GL_ARRAY_BUFFER, count*sizeof(ClipRect), NULL, GL_STREAM_DRAW);
-    ClipRect *masks = glMapBufferRange(GL_ARRAY_BUFFER, 0, count*sizeof(ClipRect),
-                                        GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
-    if (!masks) return false;
-    for (size_t i=0; i<count; i++)
-        masks[i] = items[i].flags & 32u ? clips[items[i].flags >> 16] : (ClipRect){0};
-    if (!glUnmapBuffer(GL_ARRAY_BUFFER)) return false;
+    glBindVertexArray(q->vao);
+    // Plain batches use the clip inside QuadInst. Skip the parallel mask stream.
+    if (indexed) {
+        glEnableVertexAttribArray(6);
+        glEnableVertexAttribArray(7);
+        glBindBuffer(GL_ARRAY_BUFFER, q->clips);
+        glBufferData(GL_ARRAY_BUFFER, count*sizeof(ClipRect), NULL, GL_STREAM_DRAW);
+        ClipRect *masks = glMapBufferRange(GL_ARRAY_BUFFER, 0, count*sizeof(ClipRect),
+                                            GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+        if (!masks) return false;
+        for (size_t i=0; i<count; i++)
+            masks[i] = items[i].flags & 32u ? clips[items[i].flags >> 16] : (ClipRect){0};
+        if (!glUnmapBuffer(GL_ARRAY_BUFFER)) return false;
+    } else {
+        glDisableVertexAttribArray(6);
+        glDisableVertexAttribArray(7);
+    }
     glUseProgram(q->program);
     glUniform2f(q->viewport, width_pt, height_pt);
     glUniform1f(q->scale, scale);
-    glBindVertexArray(q->vao);
     glBindBuffer(GL_ARRAY_BUFFER, q->instances);
     glBufferData(GL_ARRAY_BUFFER, count * sizeof *items, items, GL_STREAM_DRAW);
     glEnable(GL_BLEND);
@@ -557,6 +567,7 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
 // Linux's shaper returns pixel positions, normalized UVs and point-space clips.
 typedef struct { GlyphInst glyph; blood_f32x4 clip; } AtlasEntry;
 struct AuroraText {
+    IconCache *icons;
     UiText *fonts;
     GLuint atlas, program, vao, vbo;
     GlyphInst glyphs[4096];
@@ -593,8 +604,13 @@ static const char glyph_fs[] =
     " result=ink*texture(atlas,uv).r;\n"
     "}\n";
 
+unsigned aurora_evict_icon(AuroraText *t,const uint8_t *key,size_t len) {
+    return icons_evict(t->icons,key,len);
+}
+
 void aurora_text_destroy(AuroraText *t) {
     if (!t) return;
+    icons_free(t->icons);
     if (t->fonts) ui_text_destroy(t->fonts);
     glDeleteTextures(1, &t->atlas);
     glDeleteProgram(t->program);
@@ -603,9 +619,10 @@ void aurora_text_destroy(AuroraText *t) {
     free(t);
 }
 
-AuroraText *aurora_text_init(void) {
+AuroraText *aurora_text_init(const AuroraQuads *renderer) {
     AuroraText *t = calloc(1, sizeof *t);
     if (!t) return NULL;
+    t->icons=icons_new(renderer);
     t->fonts = ui_text_create(2);
     t->program = glCreateProgram();
     if (!t->fonts || !attach(t->program, GL_VERTEX_SHADER, glyph_vs) ||
@@ -655,6 +672,7 @@ bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
         if (kind==UI_ICON_PREWARM || !ic->byte_len || (uint64_t)ic->byte_off+ic->byte_len>length ||
             ((ic->kind&UI_ICON_OVERLAY)!=0)!=overlay || ui_icon_band(ic)!=(unsigned)band) continue;
         const uint8_t *name=bytes+ic->byte_off;
+        if (icons_draw(t->icons,ic,name,table,table_len,width/scale,height/scale,scale,light)) continue;
         const char *glyph=NULL;
         if (kind==UI_ICON_FILE) glyph=ui_icon_is_folder(name,ic->byte_len)?"■":"□";
         else if (kind==UI_ICON_SYMBOL && *name<128 && !ui_is_ascii_keycap(name,ic->byte_len))

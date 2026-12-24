@@ -9,6 +9,7 @@ typedef struct zwp_text_input_v2 TextInput;
 static void sync_panel(AuroraInput *in, bool full) {
     if (!in->ime || !in->entered) return;
     if (!in->focused) {
+        input_panel(in,0,0);
         if (in->enabled) {
             zwp_text_input_v2_set_surrounding_text(in->ime, "", 0, 0);
             zwp_text_input_v2_update_state(in->ime, in->serial, ZWP_TEXT_INPUT_V2_UPDATE_STATE_CHANGE);
@@ -59,6 +60,7 @@ static void leave(void *data, TextInput *ti, uint32_t serial, struct wl_surface 
     (void)ti; (void)serial; (void)surface;
     AuroraInput *in = data;
     in->entered = in->enabled = in->composing = false;
+    input_panel(in,0,0);
     ime_update(in,false,NULL,0,0,0);
     input_push(in, 12, 0, 0);
 }
@@ -123,7 +125,15 @@ static void erase(void *data, TextInput *ti, uint32_t before, uint32_t after) {
 }
 // Optional v2 notifications that have no equivalent in the single-line demo.
 static void panel(void *d, TextInput *t, uint32_t s, int32_t x, int32_t y, int32_t w, int32_t h) {
-    (void)d; (void)t; (void)s; (void)x; (void)y; (void)w; (void)h;
+    (void)t;
+    AuroraInput *in=d;
+    if (!s || !in->enabled || w<=0 || h<=0) { input_panel(in,0,0); return; }
+    switch (in->transform) {
+        case 1: input_panel(in,x,w); break;
+        case 2: input_panel(in,in->surface_h-y-h,h); break;
+        case 3: input_panel(in,in->surface_w-x-w,w); break;
+        default: input_panel(in,y,h);
+    }
 }
 static void style(void *d, TextInput *t, uint32_t i, uint32_t n, uint32_t s) {
     (void)d; (void)t; (void)i; (void)n; (void)s;

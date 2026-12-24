@@ -14,12 +14,15 @@ From the repository root with Blood 0.0.22 on PATH and CMake 3.21+:
 
 ```sh
 cp -r examples/aurora/hello ~/hello
-cmake -DAPP="$HOME/hello" -DHOST=ON -P pkg/ui/aurora/build.cmake
-cmake -DAPP=examples/aurora/workout -P pkg/ui/aurora/build.cmake
-cmake -DAPP=examples/aurora/workout -DARCH=aarch64 -P pkg/ui/aurora/build.cmake
+blood run aurora.main -- "$HOME/hello" --host
+blood run aurora.main -- examples/aurora/workout
+blood run aurora.main -- examples/aurora/workout --arch aarch64
 ```
 
-Use `-DBLOOD=/absolute/path/to/blood` to select the compiler. Host mode
+`blood run aurora.main -- --help` lists options. The Blood driver invokes
+`cmake -DAPP=examples/aurora/workout -P pkg/ui/aurora/build.cmake` with
+the selected settings. Use `--blood /absolute/path/to/blood` (CMake:
+`-DBLOOD=...`) to select the compiler. Host mode
 runs the Blood tests and headless CTest suite (dependencies below). The
 RPM commands run Blood tests, build, sign and validate the regular package
 in one invocation. Output: `$HOME/blood-apps/<arch>/` (`-DOUT=...`).
@@ -38,9 +41,9 @@ Edit `app.json` (three-part lowercase ID, ASCII title, version, release),
 `icon.svg` and the top-level Blood sources. The generated entry calls
 `ui.aurora.run(width, height)` with logical dimensions. Declare any
 required `Fs`, `Env`, `Clock` capabilities in `caps`. Set `swipe` to true
-for vertical drag scrolling on lists: this delays taps until release
-and takes over vertical drags after eight points. Leave it off for custom
-drag controls. The RPM template assumes MIT-licensed application code and
+for inertial scrolling on lists and two-finger UI zoom (75–160%).
+This delays taps until release and takes over vertical drags after eight
+points. Leave it off for custom drag controls. The RPM template assumes MIT-licensed application code and
 empty Aurora permissions; review these before distributing your own app.
 
 `examples/aurora/workout` uses the launcher name **Workout Native** and
@@ -49,10 +52,19 @@ from the older Qt app. It preserves the JSON format without importing
 existing records. An unreadable file blocks edits; failed writes can be
 retried from the app.
 
+To package color emoji for `IconKind.Emoji`, pass `--emoji-font /path/to/NotoColorEmoji.ttf`
+and `--emoji-license /path/to/OFL.txt` (CMake: `EMOJI_FONT` and `EMOJI_LICENSE`).
+Use the bitmap CBDT/CBLC edition. Each icon must shape to one color glyph.
+The host also checks `/usr/share/fonts/noto/NotoColorEmoji.ttf`. Regular
+text runs use the monochrome atlas. File icons distinguish documents and
+folders. Common system symbols use Aurora theme masks; unsupported names
+fall back to the shared Unicode mapping. The independent 32-entry icon
+cache can be cleared with `Window.evict_icon("")`.
+
 ## Host tests
 
 Use Blood 0.0.22, CMake 3.18+, Clang, wayland-scanner and development files
-for EGL, GLES, Wayland client/EGL, xkbcommon, HarfBuzz, Fontconfig and FreeType. Set
+for EGL, GLES, Wayland client/EGL, xkbcommon, HarfBuzz, Fontconfig, libpng and FreeType. Set
 `TEXT_PROTOCOL` to an absolute path to `text-input-unstable-v2.xml` (for
 example from the QtWayland protocol data or Godot's Aurora port).
 
@@ -69,7 +81,13 @@ cmake -S "$src" -B host -DCMAKE_C_COMPILER=clang \
   -DCORE_ARCHIVE="$core" -DTEXT_PROTOCOL="$TEXT_PROTOCOL"
 cmake --build host -j4
 (cd host && ctest --output-on-failure)
+EGL_PLATFORM=surfaceless host/aurora-render-test --bench
 ```
+
+`--bench` measures 500 batches of 256 plain quads per sample after warmup,
+including a GPU synchronization per sample. It uses a 128×128 pbuffer.
+`aurora-input-test` replays contact IDs in both release orders, coordinate
+transforms, keyboard overlap changes, tap cancellation and fling decay.
 
 For the upstream `pkg/ui/examples/smoke.blood` showcase, build a second
 archive and select its exported entry. The example verifies text, strokes,
@@ -203,13 +221,17 @@ The exported function takes `(width: f32, height: f32) -> u8` and calls
 `ui.run` with a title. The supplied RPM metadata and scripted input target
 the counter. Provide matching desktop and spec files for a different ID.
 
-The host handles one maximized window, one touch contact or left mouse
+The host handles one maximized window, touch gestures or left mouse
 button, wheel, hardware keys via the compositor's XKB map, key repeat
 when the compositor advertises a positive rate, UTF-8 Wayland
 clipboard (up to 1 MiB), system IME and hide/restore/close. Interactive scale uses
 the short edge divided by 360, clamped to 1–3, times the user zoom.
-Scale is reduced to fit larger requested logical sizes. The scripted
-counter test uses 2 px/pt.
+Scale is reduced to fit larger requested logical sizes. Apps opening with
+the supplied dimensions reflow on rotation. The first Wayland output's
+normal and quarter-turn transforms drive buffer size, input and IME cursor
+coordinates (requires compositor v2). A docked bottom keyboard reduces
+the logical viewport and visible display bounds. Floating panels and
+system cutouts have no additional insets. The scripted counter test uses 2 px/pt.
 
 `View.text_field` keeps surrounding text private by default. For a public
 field, `ui.FieldSpec { share_ime_context: true }` allows the system IME to

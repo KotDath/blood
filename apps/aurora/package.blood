@@ -1,0 +1,6 @@
+Package {
+    name: "aurora"
+    src: "."
+    entry: "aurora.main"
+    caps: [.Env, .Process, .Stdio]
+}

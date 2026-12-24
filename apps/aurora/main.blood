@@ -1,0 +1,57 @@
+/// From the checkout: blood run aurora.main -- examples/aurora/hello --host
+namespace aurora
+
+@derive(cli.Command)
+priv struct Options {
+    @cli.Command(positional: true, value_name: "APP", help: "Directory containing app.json")
+    priv app: str
+    @cli.Command(default: "x86_64", help: "RPM architecture: x86_64 or aarch64")
+    priv arch: str
+    @cli.Command(help: "Run host tests without Docker or signing keys")
+    priv host: bool
+    @cli.Command(help: "Output directory")
+    priv out: Option<str>
+    @cli.Command(help: "Directory with cached dependency archives")
+    priv deps: Option<str>
+    @cli.Command(help: "Absolute Blood compiler path")
+    priv blood: Option<str>
+    @cli.Command(help: "Noto Color Emoji bitmap font")
+    priv emoji_font: Option<str>
+    @cli.Command(help: "OFL notice for the bundled font")
+    priv emoji_license: Option<str>
+}
+
+priv fn build(opts: Options) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if opts.arch != "x86_64" && opts.arch != "aarch64" {
+        std.sys.Stdio.eprintln("Expected x86_64 or aarch64")
+        return 2u8
+    }
+    let cmd = std.sys.command("cmake")
+    std.sys.arg(mut cmd, "-DAPP=${opts.app}")
+    std.sys.arg(mut cmd, "-DARCH=${opts.arch}")
+    if opts.host { std.sys.arg(mut cmd, "-DHOST=ON") }
+    if opts.out is .Some(path) { std.sys.arg(mut cmd, "-DOUT=${path}") }
+    if opts.deps is .Some(path) { std.sys.arg(mut cmd, "-DDEPS=${path}") }
+    if opts.blood is .Some(path) { std.sys.arg(mut cmd, "-DBLOOD=${path}") }
+    if opts.emoji_font is .Some(path) { std.sys.arg(mut cmd, "-DEMOJI_FONT=${path}") }
+    if opts.emoji_license is .Some(path) { std.sys.arg(mut cmd, "-DEMOJI_LICENSE=${path}") }
+    std.sys.arg(mut cmd, "-P")
+    std.sys.arg(mut cmd, "pkg/ui/aurora/build.cmake")
+    try {
+        let result = std.sys.Process.run_status(cmd)?
+        if result.stdout.len > 0 {
+            let bytes = std.bytes.of_str(result.stdout)
+            std.sys.Stdio.write_out(bytes.view_of())?
+        }
+        if result.stderr.len > 0 { std.sys.Stdio.eprintln(result.stderr) }
+        match result.status { .Code { code } => code, _ => 1u8 }
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("aurora: ${path}: ${kind}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
+        cli.run_as<Options>("aurora", "", |opts: Options| -> u8 { build(opts) })
+    }
+}
