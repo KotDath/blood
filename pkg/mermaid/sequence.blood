@@ -195,8 +195,7 @@ priv fn seq_bump_item(mut p: SeqParser, line: u32, col: u32) fails { Error } {
 priv fn seq_take_kw(s: str, kw: str) -> Option<str> {
     let n = s.len()
     let k = kw.len()
-    if n < k { return .None }
-    if !std.text.eq_ignore_ascii_case(s[0..k], kw) { return .None }
+    if !ent_eq_ascii_at(s, 0, kw) { return .None }
     if n > k && !ent_is_hspace(s.byte(k)) { return .None }
     .Some(s[k..n].trim_view().to_owned())
 }
@@ -205,8 +204,7 @@ priv fn seq_take_kw(s: str, kw: str) -> Option<str> {
 priv fn seq_take_colon_kw(s: str, kw: str) -> Option<str> {
     let n = s.len()
     let k = kw.len()
-    if n < k { return .None }
-    if !std.text.eq_ignore_ascii_case(s[0..k], kw) { return .None }
+    if !ent_eq_ascii_at(s, 0, kw) { return .None }
     let i = k
     while i < n && ent_is_hspace(s.byte(i)) { i += 1 }
     if i >= n || s.byte(i) != ':' { return .None }

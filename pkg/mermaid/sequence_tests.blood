@@ -128,3 +128,18 @@ test "sequence handles metadata and case-insensitive header" {
     let scene = layout_sequence(s, Style.light(), HeadlessMeasure {})?
     assert scene.width > 0.0 && scene.height > 0.0
 }
+
+test "sequence handles multibyte UTF-8 statement prefixes without slicing mid-codepoint" {
+    // 2-, 3-, and 4-byte UTF-8 prefixes straddle keyword lengths checked by seq_take_kw and seq_take_colon_kw.
+    let src = "sequenceDiagram\n  日本語テスト->>café: こんにちは\n  🚀a->>ééééé: ok\n  aé->>b: two-byte\n  title: 日本語\n  note over 日本語テスト: メモ\n"
+    let parsed = parse_sequence(src, Limits {})?
+    assert parsed.participants.len() == 6
+    assert parsed.title == .Some("日本語")
+
+    // Invalid multibyte note position and unknown statement return Syntax instead of trapping.
+    assert (try parse_sequence("sequenceDiagram\n  note 日本語 of A: hi\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_sequence("sequenceDiagram\n  note left 日本 A: hi\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_sequence("sequenceDiagram\n  日本語のみ\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_sequence("sequenceDiagram\n  accTitlé: x\n", Limits {})) is .Err(.Syntax)
+    assert (try parse_sequence("sequenceDiagram\n  create 日本語 A\n", Limits {})) is .Err(.Syntax)
+}
