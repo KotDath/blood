@@ -52,14 +52,49 @@ from the older Qt app. It preserves the JSON format without importing
 existing records. An unreadable file blocks edits; failed writes can be
 retried from the app.
 
-To package color emoji for `IconKind.Emoji`, pass `--emoji-font /path/to/NotoColorEmoji.ttf`
+To package color emoji for text and `IconKind.Emoji`, pass `--emoji-font /path/to/NotoColorEmoji.ttf`
 and `--emoji-license /path/to/OFL.txt` (CMake: `EMOJI_FONT` and `EMOJI_LICENSE`).
 Use the bitmap CBDT/CBLC edition. Each icon must shape to one color glyph.
-The host also checks `/usr/share/fonts/noto/NotoColorEmoji.ttf`. Regular
-text runs use the monochrome atlas. File icons distinguish documents and
+The host also checks `/usr/share/fonts/noto/NotoColorEmoji.ttf`. Inline
+emoji use the same bitmap cache as icons. Each supported HarfBuzz cluster
+occupies 1.2 em during measurement, wrapping and drawing. This covers
+flags, skin tones, ZWJ sequences, common symbols and explicit emoji
+presentation (U+FE0F) when they shape to one color glyph. U+FE0E selects
+text presentation. Other clusters and runs without a bitmap font use
+the normal monochrome font fallback. With `--emoji-font`, the scripted
+test checks the width and pixels of `Я🔥🇷🇺👩🏽‍💻❤️Я`.
+
+File icons distinguish documents and
 folders. Common system symbols use Aurora theme masks; unsupported names
 fall back to the shared Unicode mapping. The independent 32-entry icon
 cache can be cleared with `Window.evict_icon("")`.
+
+## Custom fragment materials
+
+Put `materials.glsl` beside `app.json` and rebuild. The driver embeds the
+file in the executable. Define one GLSL ES 3.00 function without a version
+directive or `main`, for example:
+
+```glsl
+vec4 blood_material(uint slot, vec2 uv, vec2 size, vec4 fill) {
+    if (slot != 1u) return fill;
+    return fill * (0.5 + 0.5 * uv.x);
+}
+```
+
+Set `material: 1u32` on a `ui.PaintRect` in a group. Slots 1–8 share this
+function. `uv` runs from the top left (0,0) to the bottom right (1,1);
+`size` is in points. Input and output are linear premultiplied RGBA.
+The host applies borders, corner coverage and clipping. See the Workout
+header for a complete example.
+
+`Window.reload_shaders` accepts the same source as bytes (1–65536 bytes,
+no NUL). Use only trusted application code: compilation is synchronous
+on the rendering thread. A successful request means compilation was
+attempted. Read `Window.shader_reload_status` for generation, success or
+error, elapsed milliseconds and the compiler log. A failed replacement
+leaves the previous program active. The initial default returns `fill`.
+This API changes the quad material function only.
 
 ## Host tests
 
@@ -130,7 +165,7 @@ checks the rendered start, intermediate and destination pixels. Use the
 scaled to fit; a phone application should design for the logical window width.
 
 `core.cmake` strips desktop link directives in a temporary copy of the
-workspace. The original Linux backend is untouched. The standalone GPU
+workspace. The shared Linux text shaper enables its color path only for Aurora. The standalone GPU
 test needs no Blood archive. It checks gradients, shadows, clipping,
 alpha blending, a triangle, quadratic curve, arc and RGBA image lifecycle:
 
@@ -255,5 +290,5 @@ rounded shadows use a distance approximation. Glass rims, glow and squircles
 use fragment shaders. Frost samples a snapshot taken before the quad batch.
 Clipboard persistence after the source exits depends on the compositor.
 The ABI also includes optional operations that return unsupported, including
-native window glass, custom materials, accessibility, global hotkeys and
+native window glass, accessibility, global hotkeys and
 desktop multi-window services.

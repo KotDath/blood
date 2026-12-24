@@ -7,7 +7,12 @@ typedef struct {
     GLuint canvas, canvas_vao;
     GLuint image_program, image_vao, textures[256], external[64], backdrop;
     GLint viewport, scale;
+    uint32_t generation, reload_state, elapsed_ms;
+    char diagnostic[2048];
 } AuroraQuads;
+
+bool aurora_reload(AuroraQuads *q,const uint8_t *src,size_t len);
+uint64_t aurora_reload_status(const AuroraQuads *q,uint8_t *out,size_t cap);
 
 uint32_t aurora_image_upload(AuroraQuads *q, uint64_t id, const uint8_t *rgba,
                              uint64_t len, uint64_t width, uint64_t height);

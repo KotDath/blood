@@ -16,12 +16,6 @@ uint64_t blood_ui_panel_has_key_focus(uint64_t h) { (void)h;return 0; }
 uint64_t blood_ui_set_panel_origin(uint64_t h,float x,float y) { (void)h;(void)x;(void)y;return 0; }
 uint64_t blood_ui_hide_to_app(uint64_t h,int32_t pid) { (void)h;(void)pid;return 0; }
 int32_t blood_ui_launch_prev_pid(uint64_t h) { (void)h;return 0; }
-uint64_t blood_ui_reload_shaders(uint64_t h,const uint8_t *p,uint64_t n) {
-    (void)h;(void)p;(void)n;return 0;
-}
-uint64_t blood_ui_shader_reload_status(uint64_t h,uint8_t *p,uint64_t n) {
-    (void)h;(void)p;(void)n;return 0;
-}
 uint64_t blood_ui_a11y_announce(uint64_t h,const uint8_t *p,uint64_t n,uint64_t polite) {
     (void)h;(void)p;(void)n;(void)polite;return 0;
 }

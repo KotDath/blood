@@ -68,7 +68,7 @@ priv fn card(mut v: ui.View<Msg>) -> ui.Box {
 priv fn overview(stats: Stats, mut v: ui.View<Msg>) {
     let box = card(mut v)
     v.col("summary", box) { v =>
-        label(mut v, "volume", "${number(stats.total_volume)} kg", 26.0, 0x72efc2u32)
+        label(mut v, "volume", "💪 ${number(stats.total_volume)} kg", 26.0, 0x72efc2u32)
         label(mut v, "counts", "Workouts: ${stats.workouts}    Sets: ${stats.total_sets}    Reps: ${stats.total_reps}", 14.0, 0xe7f0ffu32)
     }
 }
@@ -191,6 +191,10 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
     let pad = v.style(ui.Style { pad: ui.Insets.all(14.0) })
     v.col("root", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 10.0 }) { v =>
         v.row("header", row()) { v =>
+            let _ = v.paint_rect(ui.PaintRect {
+                at: ui.Rect.new(0.0, -4.0, 164.0, 3.0), pin_y: .End,
+                fill: ui.Color.from_rgb(0x72efc2u32, 1.0), radius: 1.5, material: 1u32
+            })
             label(mut v, "title", "Workout Blood", 24.0, 0xffffffu32)
             if s.tab == .Exercises {
                 v.icon("folder", "folder", ui.Size { w: 30.0, h: 30.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })

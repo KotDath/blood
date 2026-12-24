@@ -99,6 +99,9 @@ static inline const uint8_t *shape_entry_bytes(const ShapeEntry *e) {
 }
 
 struct UiText {
+#ifdef UI_COLOR_EMOJI
+    IconCache *icons;
+#endif
     FT_Library   ft;
     float        scale;
     FaceFile     faces[UI_FACE_SLOTS];
@@ -475,6 +478,29 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
         t->shaped[i] = g;
         w += g.adv;
     }
+#ifdef UI_COLOR_EMOJI
+    // Replace complete grapheme clusters before caching advances, wrapping or truncating.
+    if (t->icons && n && n==count) {
+        uint32_t dst=0;
+        bool rtl=HB_DIRECTION_IS_BACKWARD(hb_buffer_get_direction(t->buf));
+        for (uint32_t i=0;i<n;) {
+            uint32_t start=info[i].cluster,j=i+1;
+            while (j<n && info[j].cluster==start) j++;
+            uint32_t end=rtl ? (i ? info[i-1].cluster : len) : (j<n ? info[j].cluster : len);
+            unsigned gid=aurora_cluster(t->icons,s+start,end-start);
+            if (gid) {
+                for (uint32_t k=i;k<j;k++) w-=t->shaped[k].adv;
+                float advance=(f->key&65535u)*0.30f; // 1.2 em, font key in quarter pixels
+                t->shaped[dst++]=(Shaped){.gid=0x80000000u|gid,.cluster=start,.adv=advance};
+                w+=advance;
+            } else {
+                for (uint32_t k=i;k<j;k++) t->shaped[dst++]=t->shaped[k];
+            }
+            i=j;
+        }
+        n=dst;
+    }
+#endif
     *width_px = w;
     if (cacheable && victim && count <= SHAPE_CACHE_MAX_GLYPHS) {
         size_t glyph_bytes = (size_t)n * sizeof(Shaped);
@@ -540,6 +566,22 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const S
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &shaped[i];
+#ifdef UI_COLOR_EMOJI
+        if (g->gid & 0x80000000u) {
+            if (em->n<em->cap) {
+                GlyphInst *out=&em->out[em->n++];
+                *out=(GlyphInst){.pos={(pen+em->shift_x)*em->zoom,
+                    (base_px+em->shift_y-f->cap_px*0.5f)*em->zoom},
+                    .color=em->color,.size={(_Float16)(g->adv*em->zoom),0},
+                    .clip_ix=em->clip_ix};
+                // Zero height distinguishes color entries from nonempty R8 glyphs.
+                uint32_t gid=g->gid&0x7fffffffu;
+                memcpy(&out->uv_pos,&gid,sizeof gid);
+            }
+            pen+=g->adv;
+            continue;
+        }
+#endif
         emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }

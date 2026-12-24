@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <time.h>
 #ifdef AURORA_APP
 #include "../linux/ui_linux.h"
 #include "../ui_host_abi.h"
@@ -59,6 +60,7 @@ static const char fragment[] =
     "uniform highp sampler2D backdrop;\n"
     "uniform float scale;\n"
     "out vec4 color;\n"
+    "vec4 blood_material(uint slot, vec2 uv, vec2 size, vec4 fill);\n"
     "float distanceBox(vec2 p, vec2 h, vec4 radii, bool continuous) {\n"
     "  vec2 pair=p.x>0.0?radii.yz:radii.xw;\n"
     "  float r=clamp(p.y>0.0?pair.y:pair.x,0.0,min(h.x,h.y));\n"
@@ -121,7 +123,12 @@ static const char fragment[] =
     "    color=(color+base*(1.0-color.a))*mask;\n"
     "    return;\n"
     "  }\n"
-    "  color=rim*edge+ink*(cov-edge*rim.a);\n"
+    "  vec4 fillColor=ink;\n"
+    "  if (shape>=65u && shape<=72u) {\n"
+    "    vec2 uv=(pt-box.xy)/max(box.zw,vec2(0.0001));\n"
+    "    fillColor=blood_material(shape-64u,uv,box.zw,ink);\n"
+    "  }\n"
+    "  color=rim*edge+fillColor*(cov-edge*rim.a);\n"
     "  if(effects.x>0.01 && effects.w>0.001) {\n"
     "    vec2 s=p-vec2(0,effects.y);\n"
     "    float k=0.70710678/max(0.5,effects.x*0.5);\n"
@@ -364,6 +371,67 @@ static bool attach(GLuint program, GLenum kind, const char *src) {
     return ok != 0;
 }
 
+static const char plain[]="vec4 blood_material(uint slot,vec2 uv,vec2 size,vec4 fill){return fill;}\n";
+
+// Keep the previous program and uniform locations live until linking succeeds.
+static bool install_program(AuroraQuads *q,const char *src,size_t len) {
+    GLuint program=glCreateProgram(),shader=glCreateShader(GL_FRAGMENT_SHADER);
+    GLint ok=0;
+    if (!program || !shader || !attach(program,GL_VERTEX_SHADER,vertex)) {
+        snprintf(q->diagnostic,sizeof q->diagnostic,"Cannot initialize material pipeline");
+        goto failed;
+    }
+    const GLchar *parts[]={fragment,"\n#line 1\n",src};
+    GLint lengths[]={-1,-1,(GLint)len};
+    glShaderSource(shader,3,parts,lengths);
+    glCompileShader(shader);
+    glGetShaderiv(shader,GL_COMPILE_STATUS,&ok);
+    if (!ok) {
+        glGetShaderInfoLog(shader,sizeof q->diagnostic,NULL,q->diagnostic);
+        goto failed;
+    }
+    glAttachShader(program,shader);
+    glLinkProgram(program);
+    glGetProgramiv(program,GL_LINK_STATUS,&ok);
+    if (!ok) {
+        glGetProgramInfoLog(program,sizeof q->diagnostic,NULL,q->diagnostic);
+        goto failed;
+    }
+    glDeleteShader(shader);
+    glDeleteProgram(q->program);
+    q->program=program;
+    q->viewport=glGetUniformLocation(program,"viewport");
+    q->scale=glGetUniformLocation(program,"scale");
+    return true;
+failed:
+    if (shader) glDeleteShader(shader);
+    if (program) glDeleteProgram(program);
+    if (!q->diagnostic[0]) snprintf(q->diagnostic,sizeof q->diagnostic,"Material compilation failed");
+    return false;
+}
+
+bool aurora_reload(AuroraQuads *q,const uint8_t *src,size_t len) {
+    if (!q || !src || !len || len>65536 || memchr(src,0,len)) return false;
+    struct timespec start,end;
+    clock_gettime(CLOCK_MONOTONIC,&start);
+    q->diagnostic[0]=0;
+    q->generation++;
+    q->reload_state=install_program(q,(const char *)src,len)?2:3;
+    clock_gettime(CLOCK_MONOTONIC,&end);
+    int64_t ms=((end.tv_sec-start.tv_sec)*1000000000LL+end.tv_nsec-start.tv_nsec)/1000000;
+    q->elapsed_ms=ms>65535?65535:(uint32_t)ms;
+    return true;
+}
+
+uint64_t aurora_reload_status(const AuroraQuads *q,uint8_t *out,size_t cap) {
+    size_t n=strlen(q->diagnostic);
+    if (!out) cap=0;
+    if (n>cap) n=cap;
+    if (n) memcpy(out,q->diagnostic,n);
+    return q->generation | (uint64_t)q->reload_state<<32 |
+           (uint64_t)q->elapsed_ms<<36 | (uint64_t)n<<52;
+}
+
 void aurora_quads_destroy(AuroraQuads *q) {
     glDeleteTextures(256,q->textures);
     glDeleteTextures(64,q->external);
@@ -380,20 +448,12 @@ void aurora_quads_destroy(AuroraQuads *q) {
 }
 
 bool aurora_quads_init(AuroraQuads *q) {
-    *q = (AuroraQuads){.program = glCreateProgram()};
-    if (!q->program || !attach(q->program, GL_VERTEX_SHADER, vertex) ||
-        !attach(q->program, GL_FRAGMENT_SHADER, fragment)) goto fail;
-    glLinkProgram(q->program);
-    GLint ok = 0;
-    glGetProgramiv(q->program, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[1024] = {0};
-        glGetProgramInfoLog(q->program, sizeof log, NULL, log);
-        fprintf(stderr, "GLES link: %s\n", log);
+    *q = (AuroraQuads){0};
+    if (!install_program(q,plain,sizeof plain-1)) {
+        fprintf(stderr,"GLES: %s\n",q->diagnostic);
         goto fail;
     }
-    q->viewport = glGetUniformLocation(q->program, "viewport");
-    q->scale = glGetUniformLocation(q->program, "scale");
+    GLint ok = 0;
     glGenVertexArrays(1, &q->vao);
     glBindVertexArray(q->vao);
     glGenBuffers(1, &q->instances);
@@ -516,7 +576,7 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
         const QuadInst *item = &items[i];
         frost |= (item->flags&16u)!=0;
         indexed |= (item->flags&32u)!=0;
-        if (item->kind > 5 || (item->flags & 0x8au) ||
+        if ((item->kind > 5 && (item->kind<65 || item->kind>72)) || (item->flags & 0x8au) ||
             ((item->flags & 32u) && (!clips || (item->flags >> 16) >= clip_count))) {
             fprintf(stderr, "unsupported quad %zu: kind=%u flags=%#x\n", i, item->kind, item->flags);
             return false;
@@ -624,6 +684,7 @@ AuroraText *aurora_text_init(const AuroraQuads *renderer) {
     if (!t) return NULL;
     t->icons=icons_new(renderer);
     t->fonts = ui_text_create(2);
+    if (t->fonts) aurora_bind_icons(t->fonts,t->icons);
     t->program = glCreateProgram();
     if (!t->fonts || !attach(t->program, GL_VERTEX_SHADER, glyph_vs) ||
         !attach(t->program, GL_FRAGMENT_SHADER, glyph_fs)) goto fail;
@@ -703,15 +764,28 @@ bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
     if (ui_text_take_dirty(t->fonts, &y0, &y1))
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, UI_ATLAS_DIM, y1-y0, GL_RED,
                         GL_UNSIGNED_BYTE, ui_text_atlas(t->fonts) + y0*UI_ATLAS_DIM);
-    glUseProgram(t->program);
-    glUniform2f(glGetUniformLocation(t->program, "viewport"), width, height);
-    glUniform1f(glGetUniformLocation(t->program, "scale"), scale);
-    glBindVertexArray(t->vao);
-    glBindBuffer(GL_ARRAY_BUFFER, t->vbo);
-    glBufferData(GL_ARRAY_BUFFER, n*sizeof(AtlasEntry), t->batch, GL_STREAM_DRAW);
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, n);
+    for (uint32_t i=0;i<n;) {
+        GlyphInst *g=&t->glyphs[i];
+        if (!g->size[1]) {
+            uint32_t gid;
+            memcpy(&gid,&g->uv_pos,sizeof gid);
+            if (!emoji_draw(t->icons,gid,g,t->batch[i].clip,width/scale,height/scale,scale)) return false;
+            i++;
+            continue;
+        }
+        uint32_t start=i;
+        while (i<n && t->glyphs[i].size[1]) i++;
+        glBindTexture(GL_TEXTURE_2D,t->atlas);
+        glUseProgram(t->program);
+        glUniform2f(glGetUniformLocation(t->program, "viewport"), width, height);
+        glUniform1f(glGetUniformLocation(t->program, "scale"), scale);
+        glBindVertexArray(t->vao);
+        glBindBuffer(GL_ARRAY_BUFFER, t->vbo);
+        glBufferData(GL_ARRAY_BUFFER,(i-start)*sizeof(AtlasEntry),t->batch+start,GL_STREAM_DRAW);
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP,0,4,i-start);
+    }
     glBindVertexArray(0);
     glUseProgram(0);
     return glGetError() == GL_NO_ERROR;

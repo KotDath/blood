@@ -249,7 +249,16 @@ static const char sample[] = "Привет";
 
 uint64_t blood_ui_capabilities(void) {
     return UI_CAP_IME | UI_CAP_TRIS | UI_CAP_ICONS | UI_CAP_LAYER_OVERLAY |
-           UI_CAP_UI_SCALE | UI_CAP_EXTERNAL_TEX;
+           UI_CAP_UI_SCALE | UI_CAP_EXTERNAL_TEX | UI_CAP_SHADER_RELOAD;
+}
+
+uint64_t blood_ui_reload_shaders(uint64_t h,const uint8_t *src,uint64_t len) {
+    if (!live_host(h) || !aurora_reload(active->renderer,src,len)) return 0;
+    if (active->renderer->reload_state==2) resize_scene(active);
+    return 1;
+}
+uint64_t blood_ui_shader_reload_status(uint64_t h,uint8_t *out,uint64_t cap) {
+    return live_host(h) ? aurora_reload_status(active->renderer,out,cap) : 0;
 }
 uint64_t blood_ui_upload_external_pixels(uint64_t host,uint64_t slot,const uint8_t *p,uint64_t len,
                                         uint64_t width,uint64_t height,uint64_t stride,uint64_t order) {
@@ -690,6 +699,21 @@ static bool frame(AuroraQuads *q, int width, int height) {
     glClear(GL_COLOR_BUFFER_BIT);
     QuadInst clipped={.rect={0,0,32,32},.flags=32};
     memcpy(&clipped.fill,lime,sizeof lime);
+    static const uint8_t src[]="vec4 blood_material(uint slot,vec2 uv,vec2 size,vec4 fill){"
+        "return slot==8u && uv.x<0.5 ? vec4(1,0,0,1) : fill;}";
+    QuadInst custom=clipped;
+    custom.kind=72;
+    uint8_t msg[8];
+    if (!aurora_quads_draw(q,&custom,1,&mask,1,width,height,1) ||
+        !pixel(10,20,height,0,255) ||
+        !aurora_reload(q,src,sizeof src-1) || q->reload_state!=2 ||
+        !aurora_reload(q,src,6) || q->reload_state!=3 ||
+        !(aurora_reload_status(q,msg,sizeof msg)>>52) ||
+        !aurora_quads_draw(q,&custom,1,&mask,1,width,height,1) ||
+        !pixel(10,20,height,255,0) || !pixel(16,20,height,0,255) ||
+        !pixel(4,20,height,0,0)) return false;
+    static const uint8_t reset[]="vec4 blood_material(uint slot,vec2 uv,vec2 size,vec4 fill){return fill;}";
+    if (!aurora_reload(q,reset,sizeof reset-1) || q->reload_state!=2) return false;
     if (!aurora_quads_draw(q,&clipped,1,&mask,1,width,height,1) ||
         !pixel(10,20,height,0,255) || !pixel(4,20,height,0,0)) return false;
     glClear(GL_COLOR_BUFFER_BIT);
@@ -711,6 +735,40 @@ static bool frame(AuroraQuads *q, int width, int height) {
            aurora_images_draw(q,&img,1,NULL,0,width/2.f,height/2.f,2) &&
            pixel(82,20,height,255,0) && pixel(90,20,height,127,128) &&
            aurora_image_release(q,img.image) && !aurora_image_release(q,img.image);
+}
+#endif
+
+#ifdef AURORA_TEST_EMOJI
+static bool mixed_text(AuroraText *text,int width,int height) {
+    static const uint8_t sample[]="Я🔥🇷🇺👩🏽‍💻❤️Я";
+    UiText *fonts=aurora_fonts(text);
+    TextRun run={.rect={0,0,320,40},.size_milli=320,.rgba={255,255,255,255},.byte_len=sizeof sample-1};
+    GlyphInst glyphs[32];
+    ClipRect clips[1];
+    uint32_t nc=0;
+    float measured=ui_text_measure(fonts,2,sample,run.byte_len,20,0,NULL,0);
+    uint32_t n=ui_text_shape(fonts,&run,1,sample,run.byte_len,false,glyphs,0,32,clips,&nc,1,0);
+    if (n!=6 || !glyphs[0].size[1] || !glyphs[5].size[1]) {
+        fprintf(stderr,"Mixed emoji run produced %u glyphs, expected 6\n",n);
+        return false;
+    }
+    for (unsigned i=1;i<=4;i++) if (glyphs[i].size[1] || glyphs[i].size[0]!=48) return false;
+    float letter=ui_text_measure(fonts,2,sample,2,20,0,NULL,0);
+    if (fabsf(measured-2*letter-96)>.1f) return false;
+    glViewport(0,0,width,height);
+    glClearColor(0,0,0,1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!aurora_text_draw(text,&run,1,NULL,0,false,0,sample,run.byte_len,NULL,0,width,height,2,false)) return false;
+    uint8_t pixels[80][320][4];
+    glReadPixels(0,height-80,320,80,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+    unsigned colored=0,tail=0;
+    for (int y=0;y<80;y++) for (int x=0;x<320;x++) {
+        uint8_t *p=pixels[y][x];
+        if (p[0]>p[2]+40) colored++;
+        if (x>=glyphs[5].pos[0] && p[1]>128) tail++;
+    }
+    printf("Mixed text: %u color pixels, %u trailing letter pixels\n",colored,tail);
+    return colored>100 && tail>10 && glGetError()==GL_NO_ERROR;
 }
 #endif
 
@@ -776,8 +834,19 @@ int main(int argc, char **argv) {
     CHECK(aurora_quads_init(&q));
 #ifdef AURORA_APP
     w.renderer = &q;
+#ifdef AURORA_MATERIALS
+    static const uint8_t materials[]={
+#include "materials.inc"
+    };
+    CHECK(aurora_reload(&q,materials,sizeof materials));
+    if (q.reload_state!=2) fprintf(stderr,"materials.glsl: %s\n",q.diagnostic);
+    CHECK(!w.scripted || q.reload_state==2);
+#endif
     w.text = aurora_text_init(w.renderer);
     CHECK(w.text);
+#ifdef AURORA_TEST_EMOJI
+    if (w.scripted) CHECK(mixed_text(w.text,w.width,w.height));
+#endif
     resize_scene(&w);
     active=&w;
     uint8_t exit_code=AURORA_ENTRY(w.width / w.input.scale, w.height / w.input.scale);

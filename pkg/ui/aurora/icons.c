@@ -66,24 +66,36 @@ static void upload(IconCache *c,Entry *e,uint8_t *rgba,unsigned w,unsigned h) {
     free(rgba);
 }
 
-static void emoji(IconCache *c,Entry *e) {
+#ifndef EMOJI_PATH
+#define EMOJI_PATH "/usr/share/" AURORA_APP_ID "/NotoColorEmoji.ttf"
+#endif
+
+unsigned emoji_glyph(IconCache *c,const uint8_t *s,unsigned len) {
+    if (!c || !len || len>KEY) return 0;
     if (!c->tried) {
         c->tried=true;
-        if (FT_Init_FreeType(&c->lib)) return;
-        if (FT_New_Face(c->lib,"/usr/share/" AURORA_APP_ID "/NotoColorEmoji.ttf",0,&c->face) &&
-            FT_New_Face(c->lib,"/usr/share/fonts/noto/NotoColorEmoji.ttf",0,&c->face)) return;
-        if (!FT_HAS_COLOR(c->face) || FT_Select_Size(c->face,0)) return;
+        if (FT_Init_FreeType(&c->lib)) return 0;
+        if (FT_New_Face(c->lib,EMOJI_PATH,0,&c->face) &&
+            FT_New_Face(c->lib,"/usr/share/fonts/noto/NotoColorEmoji.ttf",0,&c->face)) return 0;
+        if (!FT_HAS_COLOR(c->face) || FT_Select_Size(c->face,0)) return 0;
         c->font=hb_ft_font_create_referenced(c->face);
     }
-    if (!c->font) return;
+    if (!c->font) return 0;
     hb_buffer_t *b=hb_buffer_create();
-    hb_buffer_add_utf8(b,(const char *)e->key,e->len,0,e->len);
+    hb_buffer_add_utf8(b,(const char *)s,len,0,len);
     hb_buffer_guess_segment_properties(b);
     hb_shape(c->font,b,NULL,0);
     unsigned n=0;
     const hb_glyph_info_t *info=hb_buffer_get_glyph_infos(b,&n);
     unsigned gid=n==1 ? info[0].codepoint : 0;
     hb_buffer_destroy(b);
+    // Keep normal font fallback if this strike cannot supply a color bitmap.
+    if (!gid || FT_Load_Glyph(c->face,gid,FT_LOAD_COLOR|FT_LOAD_RENDER) ||
+        c->face->glyph->bitmap.pixel_mode!=FT_PIXEL_MODE_BGRA) return 0;
+    return gid;
+}
+
+static void emoji(IconCache *c,Entry *e,unsigned gid) {
     if (!gid || FT_Load_Glyph(c->face,gid,FT_LOAD_COLOR|FT_LOAD_RENDER)) return;
     const FT_Bitmap *bm=&c->face->glyph->bitmap;
     unsigned w=bm->width,h=bm->rows;
@@ -157,7 +169,7 @@ bool icons_draw(IconCache *c,const IconRun *run,const uint8_t *key,
         if (e->id) aurora_image_release(&c->images,e->id);
         *e=(Entry){.kind=kind,.len=run->byte_len};
         memcpy(e->key,key,e->len);
-        if (kind==UI_ICON_EMOJI) emoji(c,e);
+        if (kind==UI_ICON_EMOJI) emoji(c,e,emoji_glyph(c,key,e->len));
         else theme(c,e);
     }
     if (!e->id) return false;
@@ -182,4 +194,27 @@ bool icons_draw(IconCache *c,const IconRun *run,const uint8_t *key,
     }
     memcpy(&m.tint,tint,sizeof tint);
     return aurora_images_draw(&c->images,&m,1,table,count,w,h,scale);
+}
+
+bool emoji_draw(IconCache *c,unsigned gid,const GlyphInst *g,blood_f32x4 clip,
+                float width,float height,float scale) {
+    // Text is keyed by glyph ID so cached shaping never borrows the source bytes.
+    Entry *e=NULL;
+    for (unsigned i=0;i<CAP;i++) {
+        Entry *p=&c->entries[i];
+        if (p->kind==4 && p->len==sizeof gid && !memcmp(p->key,&gid,sizeof gid)) { e=p; break; }
+    }
+    if (!e) {
+        e=&c->entries[c->next++%CAP];
+        if (e->id) aurora_image_release(&c->images,e->id);
+        *e=(Entry){.kind=4,.len=sizeof gid};
+        memcpy(e->key,&gid,sizeof gid);
+        emoji(c,e,gid);
+    }
+    if (!e->id) return false;
+    float w=g->size[0]/scale,h=w/e->aspect;
+    ImageInst m={.image=e->id,.uv={0,0,1,1},.clip=clip,
+        .rect={g->pos[0]/scale,g->pos[1]/scale-h/2,w,h}};
+    for (int i=0;i<4;i++) m.tint[i]=g->color[3];
+    return aurora_images_draw(&c->images,&m,1,NULL,0,width,height,scale);
 }
