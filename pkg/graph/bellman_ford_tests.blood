@@ -282,15 +282,15 @@ test "bellman_ford_cycle_node and overflow classification handle acyclic, cyclic
         .None => assert false,
     }
 
-    assert bellman_ford_overflow_err_i64(cyc3, 3u32, 1u32, false) == Error.DistanceOverflow {}
-    match bellman_ford_overflow_err_i64(cyc3, 3u32, 1u32, true) {
+    assert bellman_ford_overflow_error_i64(cyc3, 3, 1, .Positive) == .DistanceOverflow
+    match bellman_ford_overflow_error_i64(cyc3, 3, 1, .Negative) {
         .NegativeCycle { node } => {
             assert node.raw >= 1u32
             assert node.raw <= 3u32
         },
         _ => assert false,
     }
-    assert bellman_ford_overflow_err_i64(chain, 2u32, 3u32, true) == Error.DistanceOverflow {}
+    assert bellman_ford_overflow_error_i64(chain, 2, 3, .Negative) == .DistanceOverflow
 }
 
 test "Bellman-Ford returns an on-cycle witness even when a downstream sink relaxes first" {
