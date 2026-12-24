@@ -15,6 +15,9 @@ test "outside clicks do nothing and ten clicks on plus wrap the digit" {
             let _ = scene.step_with(app, mut shell, ui.OutlineText {}, draw)
             assert shell.core.fb.quads.len() >= 10u64
             assert shell.core.fb.runs.len() >= 3u64
+            assert shell.core.fb.icons.len() == 1u64
+            assert shell.core.fb.tris.len() == 1u64
+            assert shell.core.fb.strokes.len() == 1u64
             now += 16000000u64
         }
         assert app.count == click % 10u64

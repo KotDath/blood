@@ -1,6 +1,6 @@
 Name: ru.kotdath.bloodcounter
 Version: 0.1
-Release: 2
+Release: 3
 Summary: Blood UI counter for Aurora OS
 License: MIT AND FTL
 URL: https://github.com/KotDath/blood

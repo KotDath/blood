@@ -4,6 +4,10 @@
 #include <string.h>
 #ifdef AURORA_COUNTER
 #include "../linux/ui_linux.h"
+#include "../ui_host_abi.h"
+#include "../ui_clips.h"
+#include "../ui_icons.h"
+#include <math.h>
 #include <stdlib.h>
 #endif
 
@@ -18,6 +22,10 @@ static const char vertex[] =
     "layout(location=5) in vec4 stroke;\n"
     "layout(location=6) in vec4 clipBox;\n"
     "layout(location=7) in vec4 clipRadii;\n"
+    "layout(location=8) in vec4 shadow;\n"
+    "layout(location=9) in uint kind;\n"
+    "flat out vec4 effects;\n"
+    "flat out highp uint shape;\n"
     "flat out vec4 maskBox, maskRadii;\n"
     "uniform vec2 viewport;\n"
     "out vec2 pt;\n"
@@ -25,7 +33,9 @@ static const char vertex[] =
     "flat out float thickness;\n"
     "void main() {\n"
     "  vec2 uv = vec2(gl_VertexID & 1, gl_VertexID >> 1);\n"
-    "  pt = rect.xy + rect.zw * uv;\n"
+    "  effects = shadow; shape = kind;\n"
+    "  float pad = kind==0u && shadow.x>0.01 && shadow.w>0.001 ? shadow.x*2.4+abs(shadow.y)+2.0 : 0.0;\n"
+    "  pt = rect.xy + rect.zw * uv + (2.0*uv-1.0)*pad;\n"
     "  gl_Position = vec4(pt / viewport * vec2(2,-2) + vec2(-1,1), 0, 1);\n"
     "  box = rect; bounds = clip; corners = radii; ink = fill;\n"
     "  thickness = border.x; rim = stroke;\n"
@@ -39,29 +49,225 @@ static const char fragment[] =
     "flat in vec4 box, bounds, corners, ink, rim;\n"
     "flat in float thickness;\n"
     "flat in vec4 maskBox, maskRadii;\n"
+    "flat in vec4 effects;\n"
+    "flat in highp uint shape;\n"
     "uniform float scale;\n"
     "out vec4 color;\n"
-    "float coverage(vec4 b, vec4 radii) {\n"
-    "  vec2 h=b.zw*0.5, p=pt-b.xy-h;\n"
+    "float distanceBox(vec2 p, vec2 h, vec4 radii) {\n"
     "  vec2 pair=p.x>0.0?radii.yz:radii.xw;\n"
     "  float r=clamp(p.y>0.0?pair.y:pair.x,0.0,min(h.x,h.y));\n"
     "  vec2 d=abs(p)-h+r;\n"
-    "  return clamp(0.5-(length(max(d,0.0))+min(max(d.x,d.y),0.0)-r)*scale,0.0,1.0);\n"
+    "  return length(max(d,0.0))+min(max(d.x,d.y),0.0)-r;\n"
+    "}\n"
+    "float coverage(float d) { return clamp(0.5-d*scale,0.0,1.0); }\n"
+    "vec2 erf2(vec2 x) {\n"
+    "  vec2 a=abs(x), b=1.0+a*(0.278393+a*(0.230389+a*(0.000972+a*0.078108)));\n"
+    "  b*=b; return sign(x)*(1.0-1.0/(b*b));\n"
     "}\n"
     "void main() {\n"
     "  if (bounds != vec4(0) && (any(lessThan(pt, bounds.xy)) ||\n"
     "      any(greaterThanEqual(pt, bounds.xy + bounds.zw)))) discard;\n"
     "  vec2 h = box.zw * 0.5;\n"
     "  vec2 p = pt - box.xy - h;\n"
-    "  vec2 pair = p.x > 0.0 ? corners.yz : corners.xw;\n"
-    "  float r = clamp(p.y > 0.0 ? pair.y : pair.x, 0.0, min(h.x,h.y));\n"
-    "  vec2 d = abs(p) - h + r;\n"
-    "  float sdf = length(max(d,0.0)) + min(max(d.x,d.y),0.0) - r;\n"
-    "  float cov = r > 0.0 ? clamp(0.5 - sdf * scale,0.0,1.0) : 1.0;\n"
-    "  if(maskBox!=vec4(0)) cov*=coverage(maskBox,maskRadii);\n"
-    "  float edge = thickness > 0.0 ? clamp(0.5 + (sdf + thickness)*scale,0.0,1.0) : 0.0;\n"
-    "  color = (rim * edge + ink * (1.0 - edge * rim.a)) * cov;\n"
+    "  float sdf=distanceBox(p,h,corners), cov=coverage(sdf);\n"
+    "  vec2 mh=maskBox.zw*0.5;\n"
+    "  float mask=maskBox==vec4(0)?1.0:coverage(distanceBox(pt-maskBox.xy-mh,mh,maskRadii));\n"
+    "  float edge=max(cov-coverage(sdf+thickness),0.0);\n"
+    "  if(shape==5u) {\n"
+    "    vec2 uv=clamp((pt-box.xy)/max(box.zw,vec2(1)),0.0,1.0);\n"
+    "    float a=clamp(effects.y,0.0,1.0)*edge;\n"
+    "    color=(vec4(a)+mix(ink,rim,effects.x>0.5?uv.y:uv.x)*(cov-a))*mask;\n"
+    "    return;\n"
+    "  }\n"
+    "  color=rim*edge+ink*(cov-edge*rim.a);\n"
+    "  if(effects.x>0.01 && effects.w>0.001) {\n"
+    "    vec2 s=p-vec2(0,effects.y);\n"
+    "    float k=0.70710678/max(0.5,effects.x*0.5);\n"
+    "    vec2 g=0.5*(erf2((h-s)*k)+erf2((h+s)*k));\n"
+    "    float blur=corners==vec4(0)?g.x*g.y:0.5*(1.0-erf2(vec2(distanceBox(s,h,corners)*k)).x);\n"
+    "    color.a+=(1.0-color.a)*blur*effects.w;\n"
+    "  }\n"
+    "  color*=mask;\n"
     "}\n";
+
+// Both Canvas records occupy four 16-byte lanes. Integer attributes preserve
+// the packed half colours, including on ES 3.0 implementations without SSBOs.
+static const char canvas_vertex[] =
+    "#version 300 es\n"
+    "layout(location=0) in vec4 ab;\n"
+    "layout(location=1) in uvec4 cd;\n"
+    "layout(location=2) in uvec4 inks;\n"
+    "layout(location=3) in uvec4 meta;\n"
+    "layout(location=4) in vec4 clipBox;\n"
+    "layout(location=5) in vec4 clipRadii;\n"
+    "uniform vec2 viewport; uniform bool stroke;\n"
+    "out vec2 pt; out vec4 paint;\n"
+    "flat out vec4 ctrl, extent, arc, bounds, radii;\n"
+    "flat out highp uvec4 info;\n"
+    "vec4 unpack4(uvec2 v){return vec4(unpackHalf2x16(v.x),unpackHalf2x16(v.y));}\n"
+    "void main(){\n"
+    "  bounds=clipBox; radii=clipRadii; ctrl=ab; extent=uintBitsToFloat(cd);\n"
+    "  arc=unpack4(inks.xy); info=meta;\n"
+    "  if(stroke){\n"
+    "    vec2 pad=vec2(extent.z+2.0);\n"
+    "    vec2 lo=min(ab.xy,min(ab.zw,extent.xy))-pad;\n"
+    "    vec2 hi=max(ab.xy,max(ab.zw,extent.xy))+pad;\n"
+    "    if(meta.w==2u){lo=ab.xy-extent.x-pad; hi=ab.xy+extent.x+pad;}\n"
+    "    pt=mix(lo,hi,vec2(gl_VertexID&1,gl_VertexID>>1)); paint=unpack4(inks.zw);\n"
+    "  }else{\n"
+    "    pt=gl_VertexID==0?ab.xy:(gl_VertexID==1?ab.zw:extent.xy);\n"
+    "    paint=unpack4(gl_VertexID==0?cd.zw:(gl_VertexID==1?inks.xy:inks.zw));\n"
+    "  }\n"
+    "  gl_Position=vec4(pt/viewport*vec2(2,-2)+vec2(-1,1),0,1);\n"
+    "}\n";
+
+static const char canvas_fragment[] =
+    "#version 300 es\n"
+    "precision highp float; precision highp int;\n"
+    "in vec2 pt; in vec4 paint; uniform bool stroke; uniform float scale;\n"
+    "flat in vec4 ctrl, extent, arc, bounds, radii;\n"
+    "flat in uvec4 info; out vec4 color;\n"
+    "vec2 curve(float t){return mix(mix(ctrl.xy,ctrl.zw,t),mix(ctrl.zw,extent.xy,t),t);}\n"
+    "vec2 circle(float t){float a=mix(ctrl.z,ctrl.w,t);return ctrl.xy+extent.x*vec2(cos(a),sin(a));}\n"
+    "void main(){\n"
+    "  float cov=1.0;\n"
+    "  if(info.x!=0xffffffffu){\n"
+    "    vec2 h=bounds.zw*0.5,p=pt-bounds.xy-h;\n"
+    "    vec2 pair=p.x>0.0?radii.yz:radii.xw;\n"
+    "    float r=clamp(p.y>0.0?pair.y:pair.x,0.0,min(h.x,h.y));\n"
+    "    vec2 d=abs(p)-h+r;\n"
+    "    cov=clamp(0.5-(length(max(d,0.0))+min(max(d.x,d.y),0.0)-r)*scale,0.0,1.0);\n"
+    "    if(cov==0.0)discard;\n"
+    "  }\n"
+    "  if(stroke){\n"
+    "    float t=0.5,d; bool roundCap=(info.z&1u)!=0u;\n"
+    "    if(info.w==2u){\n"
+    "      vec2 p=pt-ctrl.xy; float sweep=ctrl.w-ctrl.z;\n"
+    "      float a=dot(p,p)>1e-12?atan(p.y,p.x):ctrl.z;\n"
+    "      t=sweep==0.0?0.0:mod((a-ctrl.z)*sign(sweep),6.283185307)/abs(sweep);\n"
+    "      d=abs(length(p)-extent.x);\n"
+    "      if(t<arc.x||t>arc.y){\n"
+    "        if(!roundCap)discard;\n"
+    "        t=distance(pt,circle(arc.x))<distance(pt,circle(arc.y))?arc.x:arc.y;\n"
+    "        d=distance(pt,circle(t));\n"
+    "      }\n"
+    "    }else{\n"
+    "      vec2 v=ctrl.zw-ctrl.xy,b=ctrl.xy-2.0*ctrl.zw+extent.xy;\n"
+    "      for(int i=0;i<5;i++){\n"
+    "        vec2 delta=curve(t)-pt,tanv=2.0*(v+t*b);\n"
+    "        float den=dot(tanv,tanv)+2.0*dot(delta,b);\n"
+    "        if(abs(den)<1e-8)break;\n"
+    "        t=clamp(t-dot(delta,tanv)/den,0.0,1.0);\n"
+    "      }\n"
+    "      t=clamp(t,arc.x,arc.y); vec2 delta=pt-curve(t);\n"
+    "      float side=dot(delta,v+t*b);\n"
+    "      if(!roundCap&&((t<=arc.x&&side<0.0)||(t>=arc.y&&side>0.0)))discard;\n"
+    "      d=length(delta);\n"
+    "    }\n"
+    "    cov*=clamp(0.5+(extent.z-d)*scale/0.75,0.0,1.0);\n"
+    "    if(arc.z>0.01){float f=clamp((t-arc.x)*extent.w*scale/arc.z,0.0,1.0);cov*=f*f;}\n"
+    "    if((info.z&16u)!=0u&&arc.w>0.01&&fract(t*extent.w/arc.w)>float(info.y)/255.0)discard;\n"
+    "  }\n"
+    "  color=paint*cov;\n"
+    "}\n";
+
+static const char image_vertex[] =
+    "#version 300 es\n"
+    "layout(location=0) in vec4 rect;\n"
+    "layout(location=1) in vec4 coords;\n"
+    "layout(location=2) in vec4 tint;\n"
+    "uniform vec2 viewport; out vec2 pt, uv; out vec4 paint;\n"
+    "void main(){\n"
+    "  vec2 o=vec2(gl_VertexID&1,gl_VertexID>>1);\n"
+    "  pt=rect.xy+rect.zw*o; uv=mix(coords.xy,coords.zw,o); paint=tint;\n"
+    "  gl_Position=vec4(pt/viewport*vec2(2,-2)+vec2(-1,1),0,1);\n"
+    "}\n";
+static const char image_fragment[] =
+    "#version 300 es\n"
+    "precision highp float; in vec2 pt,uv; in vec4 paint;\n"
+    "uniform sampler2D tex; uniform vec4 bounds,radii; uniform float scale; out vec4 color;\n"
+    "void main(){\n"
+    "  float cov=1.0;\n"
+    "  if(bounds!=vec4(0)){\n"
+    "    vec2 h=bounds.zw*0.5,p=pt-bounds.xy-h;\n"
+    "    vec2 pair=p.x>0.0?radii.yz:radii.xw;\n"
+    "    float r=clamp(p.y>0.0?pair.y:pair.x,0.0,min(h.x,h.y));\n"
+    "    vec2 d=abs(p)-h+r;\n"
+    "    cov=clamp(0.5-(length(max(d,0.0))+min(max(d.x,d.y),0.0)-r)*scale,0.0,1.0);\n"
+    "  }\n"
+    "  vec4 c=texture(tex,uv); color=vec4(c.rgb*c.a,c.a)*paint*cov;\n"
+    "}\n";
+
+uint32_t aurora_image_upload(AuroraQuads *q, uint64_t id, const uint8_t *rgba,
+                             uint64_t len, uint64_t width, uint64_t height) {
+    GLint max_size=0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE,&max_size);
+    if (!rgba || !width || !height || width>(uint64_t)max_size || height>(uint64_t)max_size ||
+        len!=width*height*4 || id>256 || (id && !q->textures[id-1])) return 0;
+    if (!id) {
+        for (id=1; id<=256 && q->textures[id-1]; id++) {}
+        if (id>256) return 0;
+    }
+    GLuint texture=0;
+    glGenTextures(1,&texture);
+    glBindTexture(GL_TEXTURE_2D,texture);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D,0,GL_SRGB8_ALPHA8,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,rgba);
+    if (glGetError()!=GL_NO_ERROR) {
+        glDeleteTextures(1,&texture);
+        return 0;
+    }
+    glDeleteTextures(1,&q->textures[id-1]);
+    q->textures[id-1]=texture;
+    return id;
+}
+
+bool aurora_image_release(AuroraQuads *q, uint64_t id) {
+    if (!id || id>256 || !q->textures[id-1]) return false;
+    glDeleteTextures(1,&q->textures[id-1]);
+    q->textures[id-1]=0;
+    return true;
+}
+
+bool aurora_images_draw(const AuroraQuads *q, const ImageInst *images, size_t count,
+                        const ClipRect *clips, size_t nc, float width, float height, float scale) {
+    if (!count) return true;
+    if (!images || count>INT_MAX || count>PTRDIFF_MAX/sizeof *images) return false;
+    GLuint p=q->image_program;
+    glUseProgram(p);
+    glUniform2f(glGetUniformLocation(p,"viewport"),width,height);
+    glUniform1f(glGetUniformLocation(p,"scale"),scale);
+    GLint box=glGetUniformLocation(p,"bounds"), radii=glGetUniformLocation(p,"radii");
+    glBindVertexArray(q->image_vao);
+    glBindBuffer(GL_ARRAY_BUFFER,q->instances);
+    glBufferData(GL_ARRAY_BUFFER,count*sizeof *images,images,GL_STREAM_DRAW);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    for (size_t i=0;i<count;i++) {
+        const ImageInst *m=images+i;
+        if (!m->image || m->image>256 || !q->textures[m->image-1]) continue;
+        ClipRect mask={.rect=m->clip};
+        if (m->flags&32u) {
+            if (!clips || (m->flags>>16)>=nc) return false;
+            mask=clips[m->flags>>16];
+        }
+        glUniform4fv(box,1,(const GLfloat *)&mask.rect);
+        glUniform4fv(radii,1,(const GLfloat *)&mask.radii);
+        glBindTexture(GL_TEXTURE_2D,q->textures[m->image-1]);
+        const size_t offsets[]={offsetof(ImageInst,rect),offsetof(ImageInst,uv),offsetof(ImageInst,tint)};
+        for (GLuint j=0;j<3;j++)
+            glVertexAttribPointer(j,4,j==2?GL_HALF_FLOAT:GL_FLOAT,GL_FALSE,sizeof *m,
+                                  (const void *)(i*sizeof *m+offsets[j]));
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP,0,4,1);
+    }
+    glBindVertexArray(0);
+    glUseProgram(0);
+    return glGetError()==GL_NO_ERROR;
+}
 
 static bool attach(GLuint program, GLenum kind, const char *src) {
     GLuint shader = glCreateShader(kind);
@@ -82,6 +288,11 @@ static bool attach(GLuint program, GLenum kind, const char *src) {
 }
 
 void aurora_quads_destroy(AuroraQuads *q) {
+    glDeleteTextures(256,q->textures);
+    glDeleteVertexArrays(1,&q->image_vao);
+    glDeleteProgram(q->image_program);
+    glDeleteVertexArrays(1, &q->canvas_vao);
+    glDeleteProgram(q->canvas);
     glDeleteVertexArrays(1, &q->vao);
     glDeleteBuffers(1, &q->instances);
     glDeleteBuffers(1, &q->clips);
@@ -117,12 +328,46 @@ bool aurora_quads_init(AuroraQuads *q) {
                               sizeof(QuadInst), (const void *)offsets[i]);
         glVertexAttribDivisor(i, 1);
     }
+    glEnableVertexAttribArray(8);
+    glVertexAttribPointer(8, 4, GL_HALF_FLOAT, GL_FALSE, sizeof(QuadInst), (const void *)offsetof(QuadInst, shadow));
+    glVertexAttribDivisor(8, 1);
+    glEnableVertexAttribArray(9);
+    glVertexAttribIPointer(9, 1, GL_UNSIGNED_INT, sizeof(QuadInst), (const void *)offsetof(QuadInst, kind));
+    glVertexAttribDivisor(9, 1);
     glGenBuffers(1, &q->clips);
     glBindBuffer(GL_ARRAY_BUFFER, q->clips);
     for (GLuint i=6; i<=7; ++i) {
         glEnableVertexAttribArray(i);
         glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, sizeof(ClipRect),
                               (const void *)(uintptr_t)((i-6)*16));
+        glVertexAttribDivisor(i, 1);
+    }
+    q->image_program=glCreateProgram();
+    if (!q->image_program || !attach(q->image_program,GL_VERTEX_SHADER,image_vertex) ||
+        !attach(q->image_program,GL_FRAGMENT_SHADER,image_fragment)) goto fail;
+    glLinkProgram(q->image_program);
+    glGetProgramiv(q->image_program,GL_LINK_STATUS,&ok);
+    if (!ok) goto fail;
+    glGenVertexArrays(1,&q->image_vao);
+    glBindVertexArray(q->image_vao);
+    for (GLuint i=0;i<3;i++) {
+        glEnableVertexAttribArray(i);
+        glVertexAttribDivisor(i,1);
+    }
+    q->canvas = glCreateProgram();
+    if (!q->canvas || !attach(q->canvas, GL_VERTEX_SHADER, canvas_vertex) ||
+        !attach(q->canvas, GL_FRAGMENT_SHADER, canvas_fragment)) goto fail;
+    glLinkProgram(q->canvas);
+    glGetProgramiv(q->canvas, GL_LINK_STATUS, &ok);
+    if (!ok) goto fail;
+    glGenVertexArrays(1, &q->canvas_vao);
+    glBindVertexArray(q->canvas_vao);
+    for (GLuint i=0; i<6; i++) {
+        glBindBuffer(GL_ARRAY_BUFFER, i<4 ? q->instances : q->clips);
+        glEnableVertexAttribArray(i);
+        const void *offset = (const void *)(uintptr_t)((i%4)*16);
+        if (i>0 && i<4) glVertexAttribIPointer(i, 4, GL_UNSIGNED_INT, 64, offset);
+        else glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, i<4 ? 64 : 32, offset);
         glVertexAttribDivisor(i, 1);
     }
     glBindVertexArray(0);
@@ -132,6 +377,45 @@ fail:
     return false;
 }
 
+bool aurora_canvas_draw(const AuroraQuads *q, const TriInst *tris, size_t nt,
+                        const StrokeInst *strokes, size_t ns, const ClipRect *clips,
+                        size_t nc, float width, float height, float scale) {
+    if (!nt && !ns) return true;
+    if ((nt && !tris) || (ns && !strokes) || (nc && !clips) ||
+        nt>INT_MAX || ns>INT_MAX || nt>PTRDIFF_MAX/64 || ns>PTRDIFF_MAX/64) return false;
+    glUseProgram(q->canvas);
+    glUniform2f(glGetUniformLocation(q->canvas, "viewport"), width, height);
+    glUniform1f(glGetUniformLocation(q->canvas, "scale"), scale);
+    glBindVertexArray(q->canvas_vao);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    for (int pass=0; pass<2; ++pass) {
+        size_t n = pass ? ns : nt;
+        if (!n) continue;
+        glBindBuffer(GL_ARRAY_BUFFER, q->clips);
+        glBufferData(GL_ARRAY_BUFFER, n*sizeof(ClipRect), NULL, GL_STREAM_DRAW);
+        ClipRect *m = glMapBufferRange(GL_ARRAY_BUFFER, 0, n*sizeof(ClipRect), GL_MAP_WRITE_BIT);
+        if (!m) return false;
+        for (size_t i=0; i<n; ++i) {
+            uint32_t ix = pass ? strokes[i].meta[0] : tris[i].meta[0];
+            if (!pass && ix != UINT32_MAX) ix &= 0xffff;
+            if (ix != UINT32_MAX && ix >= nc) {
+                glUnmapBuffer(GL_ARRAY_BUFFER);
+                return false;
+            }
+            m[i] = ix == UINT32_MAX ? (ClipRect){0} : clips[ix];
+        }
+        if (!glUnmapBuffer(GL_ARRAY_BUFFER)) return false;
+        glBindBuffer(GL_ARRAY_BUFFER, q->instances);
+        glBufferData(GL_ARRAY_BUFFER, n*64, pass ? (const void *)strokes : (const void *)tris, GL_STREAM_DRAW);
+        glUniform1i(glGetUniformLocation(q->canvas, "stroke"), pass);
+        glDrawArraysInstanced(pass ? GL_TRIANGLE_STRIP : GL_TRIANGLES, 0, pass ? 4 : 3, n);
+    }
+    glBindVertexArray(0);
+    glUseProgram(0);
+    return glGetError()==GL_NO_ERROR;
+}
+
 bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count,
                        const ClipRect *clips, size_t clip_count,
                        float width_pt, float height_pt, float scale) {
@@ -139,13 +423,10 @@ bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count
     if (!items || count > INT_MAX || count > PTRDIFF_MAX / sizeof *items ||
         !(width_pt > 0 && height_pt > 0 && scale > 0)) return false;
     // Fail the whole batch before drawing if it needs another shader.
-    // Compare the half lanes as bits: GCC 12 on x86 uses uint16_t storage.
-    const blood_f16x4 zero = {0};
     for (size_t i = 0; i < count; ++i) {
         const QuadInst *item = &items[i];
-        if (item->kind || (item->flags & 0x9bu) ||
-            ((item->flags & 32u) && (!clips || (item->flags >> 16) >= clip_count)) ||
-            memcmp(&item->shadow, &zero, sizeof zero)) {
+        if ((item->kind != 0 && item->kind != 5) || (item->flags & 0x9bu) ||
+            ((item->flags & 32u) && (!clips || (item->flags >> 16) >= clip_count))) {
             fprintf(stderr, "unsupported quad %zu: kind=%u flags=%#x\n", i, item->kind, item->flags);
             return false;
         }
@@ -183,6 +464,8 @@ struct AuroraText {
     AtlasEntry batch[4096];
 };
 
+UiText *aurora_fonts(AuroraText *t) { return t->fonts; }
+
 static const char glyph_vs[] =
     "#version 300 es\n"
     "layout(location=0) in vec2 pos;\n"
@@ -191,12 +474,13 @@ static const char glyph_vs[] =
     "layout(location=3) in vec2 origin;\n"
     "layout(location=4) in vec2 extent;\n"
     "layout(location=5) in vec4 clip;\n"
+    "uniform float scale;\n"
     "uniform vec2 viewport;\n"
     "flat out vec4 ink, bounds;\n"
     "out vec2 uv, pt;\n"
     "void main(){\n"
     " vec2 c=vec2(gl_VertexID&1,gl_VertexID>>1);\n"
-    " vec2 px=pos+c*size; pt=px*0.5; uv=origin+c*extent; ink=color; bounds=clip;\n"
+    " vec2 px=pos+c*size; pt=px/scale; uv=origin+c*extent; ink=color; bounds=clip;\n"
     " gl_Position=vec4(px/viewport*vec2(2,-2)+vec2(-1,1),0,1);\n"
     "}\n";
 static const char glyph_fs[] =
@@ -256,15 +540,38 @@ fail:
 }
 
 bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
+                      const IconRun *icons, size_t icon_count, bool overlay, int band,
                       const uint8_t *bytes, size_t length, const ClipRect *table,
-                      size_t table_len, int width, int height) {
-    if (!count) return true;
-    if (table_len > 512 || count > 512-table_len) return false;
+                      size_t table_len, int width, int height, float scale) {
+    if (!count && !icon_count) return true;
+    if (table_len > 512 || count > 512-table_len || icon_count>512-table_len-count) return false;
     ui_text_begin_frame(t->fonts);
     uint32_t clips = table_len;
     if (table_len) memcpy(t->clips, table, table_len * sizeof *table);
-    uint32_t n = ui_text_shape(t->fonts, runs, count, bytes, length, false,
-        t->glyphs, 0, 4096, t->clips, &clips, 512, table_len);
+    uint32_t n=0;
+    for (size_t i=0;i<icon_count;i++) {
+        const IconRun *ic=icons+i;
+        unsigned kind=ic->kind&UI_ICON_KIND_MASK;
+        if (kind==UI_ICON_PREWARM || !ic->byte_len || (uint64_t)ic->byte_off+ic->byte_len>length ||
+            ((ic->kind&UI_ICON_OVERLAY)!=0)!=overlay || ui_icon_band(ic)!=(unsigned)band) continue;
+        const uint8_t *name=bytes+ic->byte_off;
+        const char *glyph=NULL;
+        if (kind==UI_ICON_FILE) glyph=ui_icon_is_folder(name,ic->byte_len)?"■":"□";
+        else if (kind==UI_ICON_SYMBOL && *name<128 && !ui_is_ascii_keycap(name,ic->byte_len))
+            glyph=ui_lookup_symbol(name,ic->byte_len);
+        float side=fminf(ic->rect[2],ic->rect[3]);
+        if (!(side>1)) continue;
+        float pt=kind==UI_ICON_SYMBOL && ic->size_milli ? fminf(side*0.95f,ic->size_milli/16.f) :
+                 side*(kind==UI_ICON_EMOJI?0.65f:0.8f);
+        TextRun tr={.rect=ic->rect,.clip=ic->clip,.byte_len=glyph?strlen(glyph):ic->byte_len,
+                    .size_milli=(uint16_t)fminf(65535,pt*16+0.5f),
+                    .align=1|UI_RUN_TRIM_CAP|(ic->kind&UI_ICON_CLIP_INDEX)};
+        memcpy(tr.rgba,ic->rgba,4);
+        n+=ui_text_shape(t->fonts,&tr,1,glyph?(const uint8_t *)glyph:name,tr.byte_len,false,
+                         t->glyphs,n,4096,t->clips,&clips,512,table_len);
+    }
+    n+=ui_text_shape_band(t->fonts,runs,count,bytes,length,overlay,
+        t->glyphs,n,4096,t->clips,&clips,512,table_len,band);
     for (uint32_t i = 0; i < n; ++i) {
         uint32_t slot = t->glyphs[i].clip_ix & 0xffff;
         if (slot >= clips) return false;
@@ -278,6 +585,7 @@ bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
                         GL_UNSIGNED_BYTE, ui_text_atlas(t->fonts) + y0*UI_ATLAS_DIM);
     glUseProgram(t->program);
     glUniform2f(glGetUniformLocation(t->program, "viewport"), width, height);
+    glUniform1f(glGetUniformLocation(t->program, "scale"), scale);
     glBindVertexArray(t->vao);
     glBindBuffer(GL_ARRAY_BUFFER, t->vbo);
     glBufferData(GL_ARRAY_BUFFER, n*sizeof(AtlasEntry), t->batch, GL_STREAM_DRAW);

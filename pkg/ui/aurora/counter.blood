@@ -28,7 +28,14 @@ priv fn digit(count: u64, mut v: ui.View<Msg>) {
 }
 
 priv fn draw(s: Counter, mut v: ui.View<Msg>) {
-    let blue = v.style(ui.Style { bg: .Some(ui.Color.srgb(48, 112, 224, 1.0)), radius: 16.0, font: ui.Font.sized(18.0, 0), text_align: .Some(.Center), text_trim: .Cap })
+    let blue = v.style(ui.Style {
+        gradient: .Some(ui.Gradient {
+            from: ui.Color.srgb(40, 100, 230, 1.0)
+            to: ui.Color.srgb(42, 158, 194, 1.0)
+        })
+        radius: 16.0, shadow_blur: 6.0, shadow_dy: 3.0, shadow_alpha: 0.4
+        font: ui.Font.sized(18.0, 0), text_align: .Some(.Center), text_trim: .Cap
+    })
     let gray = v.style(ui.Style { bg: .Some(ui.Color.srgb(56, 76, 96, 1.0)), radius: 12.0, font: ui.Font.sized(16.0, 0), text_align: .Some(.Center), text_trim: .Cap })
     let field = v.style(ui.Style { bg: .Some(ui.Color.srgb(56, 76, 96, 1.0)), radius: 12.0, font: ui.Font.sized(16.0, 0) })
     let title = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_MEDIUM) })
@@ -36,10 +43,21 @@ priv fn draw(s: Counter, mut v: ui.View<Msg>) {
         v.row("display", ui.Box { h: .Fixed(200.0) }, |mut v| { digit(s.count, mut v) })
         v.button_box("increment", "+  Добавить", .Fixed(260.0), .Fixed(56.0), blue, Msg.Increment)
         v.button_box("reset", "Сбросить", .Fixed(260.0), .Fixed(44.0), gray, Msg.Reset)
-        v.text_box("title", "Название счётчика", .Fixed(260.0), .Fixed(32.0), title)
+        v.row("caption", ui.Box { w: .Fixed(260.0), h: .Fixed(32.0), align: .Center }, |mut v| {
+            v.text_box("title", "Название счётчика", .Fill, .Fixed(32.0), title)
+            v.system_symbol("edit", "pencil", 28.0, 20.0, 0, .StyleInk)
+        })
         v.text_field("name", "Введите название", s.name, ui.FieldSpec {
             w: .Fixed(260.0), h: .Fixed(40.0), style: field
         }, edit)
+        v.canvas_static("progress", ui.Size { w: 260.0, h: 20.0 }, |mut c| {
+            let ink = ui.Color.srgb(112, 240, 194, 1.0)
+            let x = 6.0 + s.count.to_f32() * 27.5
+            c.line(ui.canvas.Pt.new(6.0, 10.0), ui.canvas.Pt.new(254.0, 10.0),
+                ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(70, 96, 116, 1.0) })
+            c.tri_solid(ui.canvas.Pt.new(x - 5.0, 3.0), ui.canvas.Pt.new(x + 5.0, 3.0),
+                ui.canvas.Pt.new(x, 10.0), ink, 0u32)
+        })
     })
 }
 
@@ -52,16 +70,7 @@ priv fn update(mut s: Counter, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmd
     cmds
 }
 
-priv fn editor(s: Counter, focus: ui.Id) -> Option<Editor> {
-    if focus != ui.key("root").child("name") { return .None }
-    .Some(Editor {
-        value: s.name.value.clone()
-        caret: s.name.selection.caret
-        anchor: s.name.selection.anchor
-    })
-}
-
 @export("blood_aurora_counter")
-pub fn counter(host: u64, width: f32, height: f32) -> i32 needs { Display } {
-    ui.aurora.run(host, width, height, Counter {}, draw, update, editor)
+pub fn counter(width: f32, height: f32) -> u8 needs { ui.WindowHost } {
+    ui.run("Blood Counter", width, height, Counter {}, draw, update)
 }

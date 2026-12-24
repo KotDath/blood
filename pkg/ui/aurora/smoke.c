@@ -9,6 +9,11 @@
 #include "input.h"
 #include "text-input-v2.h"
 #include "surface.h"
+#include "../ui_host_abi.h"
+#include "../ui_clips.h"
+#include "../linux/ui_linux.h"
+#include <stdlib.h>
+#include <math.h>
 #endif
 
 typedef struct {
@@ -22,12 +27,17 @@ typedef struct {
     int width, height;
 #ifdef AURORA_COUNTER
     AuroraInput input;
+    float zoom;
+    bool hidden;
     AuroraQuads *renderer;
     AuroraText *text;
     struct qt_surface_extension *extension;
     struct qt_extended_surface *extended;
     bool scripted;
     int step;
+    bool opened, failed, committed, seen_zero, seen_one;
+    uint8_t payload[4096];
+    size_t payload_len;
 #endif
 } Window;
 
@@ -58,6 +68,16 @@ static void ping(void *data, struct wl_shell_surface *role, uint32_t serial) {
     wl_shell_surface_pong(role, serial);
 }
 
+#ifdef AURORA_COUNTER
+static void resize_scene(Window *w) {
+    float short_side=fminf(w->width,w->height);
+    w->input.scale=w->scripted ? 2.f : fminf(3.f,fmaxf(1.f,short_side/360.f))*w->zoom;
+    if (w->text) ui_text_set_scale(aurora_fonts(w->text),w->input.scale);
+    if (w->opened) input_push(&w->input,2,lroundf(w->width*16.f/w->input.scale),
+                                         lroundf(w->height*16.f/w->input.scale));
+}
+#endif
+
 static void configure(void *data, struct wl_shell_surface *role, uint32_t edges,
                       int32_t width, int32_t height) {
     (void)role; (void)edges;
@@ -68,7 +88,7 @@ static void configure(void *data, struct wl_shell_surface *role, uint32_t edges,
     if (w->window) {
         wl_egl_window_resize(w->window, width, height, 0, 0);
 #ifdef AURORA_COUNTER
-        if (!w->scripted) input_push(&w->input, 2, width * 8, height * 8);
+        if (!w->scripted) resize_scene(w);
 #endif
     }
 }
@@ -81,7 +101,10 @@ static void popup_done(void *data, struct wl_shell_surface *role) {
 static void visibility(void *data, struct qt_extended_surface *surface, int32_t state) {
     (void)surface;
     Window *w = data;
-    input_push(&w->input, state == 0 || state == 3 ? 12 : 13, 0, 0);
+    w->hidden=state==0 || state==3;
+    if (w->hidden) w->input.touching=w->input.pressed=false;
+    input_push(&w->input, w->hidden ? 12 : 13, 0, 0);
+    if (!w->hidden && w->opened) resize_scene(w);
 }
 static void property(void *data, struct qt_extended_surface *s, const char *key, struct wl_array *a) {
     (void)data; (void)s; (void)key; (void)a;
@@ -109,8 +132,11 @@ static bool open_window(Window *w) {
 #endif
     w->role = wl_shell_get_shell_surface(w->shell, w->surface);
     if (!w->role || wl_shell_surface_add_listener(w->role, &events, w) < 0) return false;
-    wl_shell_surface_set_title(w->role, "Blood Counter");
-    wl_shell_surface_set_class(w->role, "ru.kotdath.bloodcounter");
+#ifdef AURORA_COUNTER
+    wl_shell_surface_set_class(w->role, AURORA_APP_ID);
+#else
+    wl_shell_surface_set_title(w->role, "Blood renderer test");
+#endif
     wl_shell_surface_set_maximized(w->role, NULL);
 #ifdef AURORA_COUNTER
     if (w->extension) {
@@ -140,60 +166,198 @@ static void close_window(Window *w) {
 }
 
 #ifdef AURORA_COUNTER
-extern int32_t blood_aurora_counter(uint64_t host, float width, float height);
+extern uint8_t AURORA_ENTRY(float width, float height);
+static _Thread_local Window *active;
+static const char sample[] = "Привет";
+
+uint64_t blood_ui_capabilities(void) {
+    return UI_CAP_IME | UI_CAP_TRIS | UI_CAP_ICONS | UI_CAP_LAYER_OVERLAY | UI_CAP_UI_SCALE;
+}
+uint64_t blood_ui_set_ui_scale(uint64_t host,uint64_t milli) {
+    Window *w=(Window *)(uintptr_t)host;
+    if (!w || milli<750 || milli>1600) return 0;
+    w->zoom=milli/1000.f;
+    resize_scene(w);
+    return 1;
+}
+float blood_ui_ui_scale(uint64_t host) { return ((Window *)(uintptr_t)host)->zoom; }
+uint64_t blood_ui_image(uint64_t host,uint64_t id,const uint8_t *rgba,uint64_t len,uint64_t width,uint64_t height) {
+    return aurora_image_upload(((Window *)(uintptr_t)host)->renderer,id,rgba,len,width,height);
+}
+uint64_t blood_ui_image_release(uint64_t host,uint64_t id) {
+    return aurora_image_release(((Window *)(uintptr_t)host)->renderer,id);
+}
+uint64_t blood_ui_now_ns(void) { return input_now(); }
+
+uint64_t blood_ui_open(uint64_t width, uint64_t height, const uint8_t *title, uint64_t len, uint64_t kind) {
+    (void)width; (void)height;
+    if (!active || active->opened || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD) return 0;
+    if (active->role && len && len<4096) {
+        char name[4096];
+        memcpy(name, title, len);
+        name[len]=0;
+        wl_shell_surface_set_title(active->role, name);
+    }
+    active->opened=true;
+    return (uintptr_t)active;
+}
+
+uint64_t blood_ui_close(uint64_t host) {
+    if (!active || host!=(uintptr_t)active) return 0;
+    active->opened=false;
+    return 1;
+}
+
+uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t cap) {
+    Window *w = (Window *)(uintptr_t)host;
+    if (!w || !next || !cap) return 0;
+    uint64_t deadline = input_now() + (wait > 2000 ? 2000 : wait)*1000000;
+    if (w->scripted && !w->failed) {
+        int step = w->step++;
+        if (step==0) input_push(&w->input, 1, 0, 0);
+        else if (step<=4) {
+            input_push(&w->input, (step & 1) ? 4 : 5, w->width * 4, (step <= 2 ? 240 : 402) * 16);
+        } else if (step==5) {
+            if (!w->input.focused) w->failed=true;
+            memcpy(w->payload, sample, sizeof sample);
+            input_push(&w->input, 16, sizeof sample-1, 0);
+        } else if (step==6) deadline=input_now()+5000000;
+        else input_push(&w->input, 10, 0, 0);
+    }
+    if (w->hidden) deadline=UINT64_MAX;
+    if (!w->failed && input_next(&w->input, w->display, next, w->payload, sizeof w->payload, deadline)<0)
+        w->failed=true;
+    if (w->failed) *next=(HostEvent){.kind=10,.t_ns=input_now()};
+    if (w->scripted && w->step==7 && (next->kind!=1 || next->t_ns<deadline)) w->failed=true;
+    w->payload_len=next->kind==16 ? next->a : next->kind==15 ? next->b : 0;
+    return 1;
+}
+
+uint64_t blood_ui_poll_live(uint64_t host, uint64_t ms, HostEvent *ev, uint64_t cap, UiLiveEventFn cb, uint64_t ctx) {
+    (void)cb; (void)ctx;
+    return blood_ui_poll(host, ms, ev, cap);
+}
+
+uint64_t blood_ui_set_ime_cursor(uint64_t host, const ImeCursor *c, uint64_t count) {
+    Window *w=(Window *)(uintptr_t)host;
+    if (!c || !count) return 0;
+    if (w->scripted) w->input.focused=c->active;
+    float scale=w->input.scale;
+    if (w->input.ime && c->active)
+        zwp_text_input_v2_set_cursor_rectangle(w->input.ime,c->x*scale,c->y*scale,c->w*scale,c->h*scale);
+    ime_update(&w->input,c->active,NULL,0,0,0);
+    return 1;
+}
+
+uint64_t blood_ui_ime_preedit(uint64_t host, uint8_t *buf, uint64_t cap) {
+    Window *w=(Window *)(uintptr_t)host;
+    if (!buf || cap<w->payload_len) return 0;
+    memcpy(buf,w->payload,w->payload_len);
+    return w->payload_len;
+}
+uint64_t blood_ui_ime_commit(uint64_t host, uint8_t *buf, uint64_t cap) {
+    uint64_t n=blood_ui_ime_preedit(host,buf,cap);
+    ((Window *)(uintptr_t)host)->payload_len=0;
+    return n;
+}
+
+float blood_ui_measure_text(uint64_t host,const uint8_t *s,uint64_t n,float pt,uint64_t face,
+                            const uint8_t *family,uint64_t len) {
+    Window *w=(Window *)(uintptr_t)host;
+    return ui_text_measure(aurora_fonts(w->text),w->input.scale,s,n,pt,face,family,len);
+}
+
+uint64_t blood_ui_font_metrics(uint64_t host,float pt,uint64_t face,float *out,uint64_t cap) {
+    Window *w=(Window *)(uintptr_t)host;
+    return cap>=4 && out && ui_text_font_metrics(aurora_fonts(w->text),pt,face,out) ? 4 : 0;
+}
+
+// Single maximized surface. Optional desktop services are not advertised.
+uint64_t blood_ui_gpu_fence(uint64_t h,uint64_t t) { (void)h;(void)t;return 0; }
+uint64_t blood_ui_set_visible(uint64_t h,uint64_t v) { (void)h;return v==1; }
+uint64_t blood_ui_set_min_size(uint64_t h,float x,float y) { (void)h;(void)x;(void)y;return 0; }
+uint64_t blood_ui_set_overlay_hits(uint64_t h,const ClipRect *r,uint64_t n,uint64_t b) {
+    (void)h;(void)r;(void)n;(void)b;return 0;
+}
+uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h;return 0; }
+uint64_t blood_ui_panel_origin(uint64_t h,float *xy,uint64_t n) { (void)h;(void)xy;(void)n;return 0; }
+uint64_t blood_ui_clipboard_read(uint64_t h,uint8_t *s,uint64_t n) { (void)h;(void)s;(void)n;return 0; }
+uint64_t blood_ui_clipboard_write(uint64_t h,const uint8_t *s,uint64_t n) { (void)h;(void)s;(void)n;return 0; }
+uint64_t blood_ui_a11y_update(uint64_t h,const A11yNode *a,uint64_t n,const uint64_t *r,uint64_t m,
+                              const uint8_t *s,uint64_t l,uint64_t f,uint64_t c) {
+    (void)h;(void)a;(void)n;(void)r;(void)m;(void)s;(void)l;(void)f;(void)c;return 0;
+}
 
 // Synchronous callback: the borrowed frame expires when we return to Blood.
-int32_t blood_aurora_present(uint64_t host, const QuadInst *items, size_t count,
+static bool draw_frame(Window *w, const QuadInst *items, size_t count,
     const TextRun *runs, size_t nr, const uint8_t *bytes, size_t len,
-    const ClipRect *clips, size_t nc, uint32_t focused,
-    const uint8_t *value, size_t value_len, uint64_t caret, uint64_t anchor, uint64_t deadline, HostEvent *next,
-    uint8_t *payload, size_t cap) {
-    Window *w = (Window *)(uintptr_t)host;
+    const ClipRect *clips, size_t nc, const TriInst *tris, size_t nt,
+    const StrokeInst *strokes, size_t ns, const IconRun *icons, size_t ni,
+    const ImageInst *images, size_t nm) {
     glViewport(0, 0, w->width, w->height);
     glClearColor(0.01f, 0.02f, 0.035f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (!aurora_quads_draw(w->renderer, items, count, clips, nc, w->width / 2.f, w->height / 2.f, 2)) {
-        fprintf(stderr, "failed to draw %zu Blood quads\n", count);
-        return -1;
+    uint32_t mask[2][8]={{0}};
+    for (size_t i=0;i<count;i++) ui_band_mask_set(mask[!!(items[i].flags&4)],ui_draw_band(items[i].flags));
+    for (size_t i=0;i<nt;i++) ui_band_mask_set(mask[!!(tris[i].meta[1]&4)],ui_tri_band(tris+i));
+    for (size_t i=0;i<nm;i++) ui_band_mask_set(mask[!!(images[i].flags&4)],ui_draw_band(images[i].flags));
+    for (size_t i=0;i<ns;i++) ui_band_mask_set(mask[!!(strokes[i].meta[2]&4)],ui_stroke_band(strokes+i));
+    for (size_t i=0;i<ni;i++) ui_band_mask_set(mask[!!(icons[i].kind&UI_ICON_OVERLAY)],ui_icon_band(icons+i));
+    for (size_t i=0;i<nr;i++) ui_band_mask_set(mask[!!(runs[i].align&UI_RUN_OVERLAY)],ui_run_band(runs+i));
+    float scale=w->input.scale,width=w->width/scale,height=w->height/scale;
+    // Keep source order within each band. Borrow contiguous spans without copying the frame.
+#define SPANS(length, flags, draw) do { \
+    for (size_t i=0;i<(length);) { \
+        if (((flags)&0xff04u)!=key) { ++i; continue; } \
+        size_t start=i++; \
+        while (i<(length) && ((flags)&0xff04u)==key) ++i; \
+        if (!(draw)) return false; \
+    } \
+} while (0)
+    for (unsigned layer=0;layer<2;layer++) for (unsigned band=0;band<=255;band++) {
+        if (!ui_band_mask_has(mask[layer],band)) continue;
+        uint32_t key=(band<<8)|(layer<<2);
+        SPANS(count,items[i].flags,aurora_quads_draw(w->renderer,items+start,i-start,clips,nc,width,height,scale));
+        SPANS(nt,tris[i].meta[1],aurora_canvas_draw(w->renderer,tris+start,i-start,NULL,0,clips,nc,width,height,scale));
+        SPANS(nm,images[i].flags,aurora_images_draw(w->renderer,images+start,i-start,clips,nc,width,height,scale));
+        SPANS(ns,strokes[i].meta[2],aurora_canvas_draw(w->renderer,NULL,0,strokes+start,i-start,clips,nc,width,height,scale));
+        if (!aurora_text_draw(w->text,runs,nr,icons,ni,layer,band,bytes,len,clips,nc,w->width,w->height,scale)) return false;
     }
-    if (!aurora_text_draw(w->text, runs, nr, bytes, len, clips, nc, w->width, w->height)) return -1;
-    ime_update(&w->input, focused, value, value_len, caret, anchor);
+#undef SPANS
     if (w->scripted) {
         // The top segment is lit for zero, dark for one. The right stays lit.
         GLubyte top[4], right[4];
         glReadPixels(w->width / 2, w->height - 89, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
         glReadPixels(w->width / 2 + 60, w->height - 145, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
         printf("frame %d: %zu quads, green(top/right) = %u/%u\n", w->step, count, top[1], right[1]);
-        if (glGetError() || count < 10 || nr < 3 || right[1] < 180 ||
-            (w->step >= 2 ? top[1] > 40 : top[1] < 180)) return -1;
+        if (glGetError() || count < 10 || nr < 3 || ni!=1 || ns!=1 || nt!=1 || right[1] < 180) return false;
+        if (w->step<=2 && top[1]>=180) w->seen_zero=true;
+        if (w->step>=3 && top[1]<=40) w->seen_one=true;
+        for (size_t i=0;i<nr;i++) {
+            if (runs[i].byte_len==sizeof sample-1 && runs[i].byte_off+sizeof sample-1<=len &&
+                !memcmp(bytes+runs[i].byte_off,sample,sizeof sample-1)) w->committed=true;
+        }
         // The Cyrillic heading sits on the clear background, without a quad.
         GLubyte label[520 * 64 * 4];
-        if (w->width < 520 || w->height < 736) return -1;
+        if (w->width < 520 || w->height < 736) return false;
         glReadPixels(w->width/2-260, w->height-736, 520, 64, GL_RGBA, GL_UNSIGNED_BYTE, label);
         unsigned lit = 0;
         for (size_t i = 1; i < sizeof label; i += 4) lit += label[i] > 100;
-        if (glGetError() || lit < 100) return -1;
+        if (glGetError() || lit < 100) return false;
     }
-    if (w->window && !eglSwapBuffers(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW))) return -1;
-    if (w->scripted) {
-        static const char sample[] = "Привет";
-        int step = w->step++;
-        if (step < 4) {
-            input_push(&w->input, (step & 1) ? 5 : 4, w->width * 4, (step < 2 ? 240 : 402) * 16);
-        } else if (step == 4) {
-            if (!focused || cap < sizeof sample) return -1;
-            memcpy(payload, sample, sizeof sample);
-            *next = (HostEvent){.kind=16, .a=sizeof sample-1, .t_ns=next->t_ns+1};
-            return 0;
-        } else if (step == 5) {
-            deadline = input_now() + 5000000;
-            int rc = input_next(&w->input, w->display, next, payload, cap, deadline);
-            return rc == 0 && next->kind == 1 && next->t_ns >= deadline ? 0 : -1;
-        } else {
-            return value_len == sizeof sample-1 && !memcmp(value, sample, value_len) ? 1 : -1;
-        }
-    }
-    return input_next(&w->input, w->display, next, payload, cap, deadline);
+    return !w->window || eglSwapBuffers(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW));
+}
+
+uint64_t blood_ui_present_frame(uint64_t host,const QuadInst *q,uint64_t nq,const TriInst *t,uint64_t nt,
+    const IconRun *icons,uint64_t ni,const TextRun *r,uint64_t nr,const uint8_t *bytes,uint64_t len,
+    const StrokeInst *s,uint64_t ns,const ImageInst *images,uint64_t nm,const ClipRect *clips,uint64_t nc,
+    uint64_t flags,uint64_t sidebar) {
+    (void)flags;(void)sidebar;
+    Window *w=(Window *)(uintptr_t)host;
+    if (w->hidden) return 0;
+    uint64_t start=input_now();
+    if (!draw_frame(w,q,nq,r,nr,bytes,len,clips,nc,t,nt,s,ns,icons,ni,images,nm)) w->failed=true;
+    return (input_now()-start)/1000;
 }
 #else
 static bool pixel(int x, int y, int height, int red, int green) {
@@ -206,7 +370,7 @@ static bool pixel(int x, int y, int height, int red, int green) {
     return false;
 }
 
-static bool frame(const AuroraQuads *q, int width, int height) {
+static bool frame(AuroraQuads *q, int width, int height) {
     // IEEE binary16 bit patterns also work on GCC targets without _Float16.
     const uint16_t one = 0x3c00, half = 0x3800, eight = 0x4800;
     const uint16_t red[] = {one, 0, 0, one}, green[] = {0, half, 0, half};
@@ -215,21 +379,65 @@ static bool frame(const AuroraQuads *q, int width, int height) {
         {.rect = {4, 4, 48, 36}},
         {.rect = {16, 8, 24, 24}, .clip = {20, 8, 16, 24}},
         {.rect = {0, 0, 64, 64}, .clip = {1, 1, 0, 64}},
+        {.rect = {2, 45, 16, 16}, .kind = 5},
+        {.rect = {20, 45, 16, 16}, .kind = 5},
+        {.rect = {40, 45, 24, 19}},
+        {.rect = {44, 46, 16, 6}},
     };
     memcpy(&items[0].radii, corners, sizeof corners);
     memcpy(&items[0].fill, red, sizeof red);
     memcpy(&items[1].fill, green, sizeof green);
     memcpy(&items[2].fill, red, sizeof red);
+    const uint16_t lime[] = {0, one, 0, one};
+    const uint16_t vertical[] = {one, 0, 0, 0};
+    const uint16_t shadow[] = {0x4000, eight, 0, half};
+    for (int i=3; i<=4; i++) {
+        memcpy(&items[i].fill, red, sizeof red);
+        memcpy(&items[i].second_ink, lime, sizeof lime);
+    }
+    memcpy(&items[4].shadow, vertical, sizeof vertical);
+    memcpy(&items[5].fill, red, sizeof red);
+    memcpy(&items[6].fill, lime, sizeof lime);
+    memcpy(&items[6].shadow, shadow, sizeof shadow);
+    TriInst tri = {.a={4,16}, .b={16,16}, .c={4,28}, .meta={0,0,0,0}};
+    memcpy(&tri.ink_a, lime, sizeof lime);
+    memcpy(&tri.ink_b, lime, sizeof lime);
+    memcpy(&tri.ink_c, lime, sizeof lime);
+    ClipRect mask = {.rect={7,16,10,12}};
+    StrokeInst strokes[] = {
+        {.ctrl={20,36,28,30}, .end_w={36,36,1,18}, .meta={UINT32_MAX,0,1,0}},
+        {.ctrl={44,24,0,3.141593f}, .end_w={6,0,1,19}, .meta={UINT32_MAX,0,1,2}},
+    };
+    const uint16_t full[] = {0, one, 0, 0};
+    for (int i=0; i<2; ++i) {
+        memcpy(&strokes[i].arc, full, sizeof full);
+        memcpy(&strokes[i].ink, lime, sizeof lime);
+    }
     glViewport(0, 0, width, height);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     QuadInst unsupported = {.kind = 1};
+    const uint8_t texel[]={0,255,0,128};
+    ImageInst img={.rect={40,8,8,8},.clip={42,8,6,8},.uv={0,0,1,1}};
+    const uint16_t white[]={one,one,one,one};
+    memcpy(&img.tint,white,sizeof white);
+    img.image=aurora_image_upload(q,0,texel,4,1,1);
     return aurora_quads_draw(q, NULL, 0, NULL, 0, width, height, 1) &&
            !aurora_quads_draw(q, &unsupported, 1, NULL, 0, width, height, 1) &&
-           aurora_quads_draw(q, items, 3, NULL, 0, width / 2.f, height / 2.f, 2) &&
+           aurora_quads_draw(q, items, sizeof items / sizeof *items, NULL, 0, width / 2.f, height / 2.f, 2) &&
            pixel(9, 9, height, 0, 0) && pixel(101, 9, height, 255, 0) &&
            pixel(36, 32, height, 255, 0) && pixel(48, 32, height, 128, 128) &&
-           pixel(48, 90, height, 0, 0);
+           pixel(11, 105, height, 195, 60) && pixel(48, 113, height, 68, 187) &&
+           pixel(104, 98, height, 0, 255) && pixel(104, 113, height, 128, 0) &&
+           aurora_canvas_draw(q, &tri, 1, strokes, 2, &mask, 1, width/2.f, height/2.f, 2) &&
+           pixel(11, 36, height, 255, 0) && pixel(16, 36, height, 0, 255) &&
+           pixel(56, 66, height, 0, 255) && pixel(88, 60, height, 0, 255) &&
+           pixel(88, 36, height, 255, 0) && img.image &&
+           !aurora_image_upload(q,img.image,texel,3,1,1) &&
+           aurora_image_upload(q,img.image,texel,4,1,1)==img.image &&
+           aurora_images_draw(q,&img,1,NULL,0,width/2.f,height/2.f,2) &&
+           pixel(82,20,height,255,0) && pixel(90,20,height,127,128) &&
+           aurora_image_release(q,img.image) && !aurora_image_release(q,img.image);
 }
 #endif
 
@@ -237,7 +445,7 @@ int main(int argc, char **argv) {
 #ifdef AURORA_COUNTER
     bool live = argc == 1 || (argc == 2 && !strcmp(argv[1], "--wayland-test"));
     if (!live && (argc != 2 || strcmp(argv[1], "--test"))) return 2;
-    Window w = {.width = 720, .height = 1600, .scripted = argc == 2};
+    Window w = {.width = 720, .height = 1600, .scripted = argc == 2, .zoom=1, .input.scale=2};
 #else
     bool live = argc == 2 && !strcmp(argv[1], "--wayland");
     if (argc != 1 && !live) return 2;
@@ -275,7 +483,11 @@ int main(int argc, char **argv) {
     w.renderer = &q;
     w.text = aurora_text_init();
     CHECK(w.text);
-    CHECK(blood_aurora_counter((uintptr_t)&w, w.width / 2.f, w.height / 2.f) == 1);
+    resize_scene(&w);
+    active=&w;
+    CHECK(AURORA_ENTRY(w.width / w.input.scale, w.height / w.input.scale) == 0);
+    active=NULL;
+    CHECK(!w.failed && (!w.scripted || (w.seen_zero && w.seen_one && w.committed)));
     if (w.scripted) puts("PASS Blood counter: 0 -> 1, Cyrillic label, field focus and commit");
 #else
     for (int i = 0; i < (live ? 3 : 1); ++i) {
@@ -285,7 +497,7 @@ int main(int argc, char **argv) {
             CHECK(wl_display_roundtrip(w.display) >= 0);
         }
     }
-    printf("PASS %dx%d: scale, corners, clipping, blending\n", w.width, w.height);
+    printf("PASS %dx%d: scale, corners, clipping, blending, gradients, shadow, triangle, curve, arc, image\n", w.width, w.height);
 #endif
     status = 0;
 done:

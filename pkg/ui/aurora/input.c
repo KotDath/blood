@@ -6,8 +6,8 @@
 #include <errno.h>
 #include <limits.h>
 
-// HostEvent coordinates are 1/16 pt, Wayland gives 1/256 px at 2 px/pt.
-static int32_t coord(wl_fixed_t x) { return x / 32; }
+// HostEvent coordinates are 1/16 pt; Wayland gives 1/256 px.
+static int32_t coord(const AuroraInput *in, wl_fixed_t x) { return x / (16.0 * in->scale); }
 enum { MOVE = 3, DOWN = 4, UP = 5, BLUR = 12 };
 
 uint64_t input_now(void) {
@@ -83,8 +83,8 @@ static void down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t t
     if (surface != in->surface || in->touching || in->pressed) return;
     in->finger = id;
     in->touching = true;
-    in->tx = coord(x);
-    in->ty = coord(y);
+    in->tx = coord(in,x);
+    in->ty = coord(in,y);
     input_push(in, DOWN, in->tx, in->ty);
 }
 
@@ -93,8 +93,8 @@ static void motion(void *data, struct wl_touch *touch, uint32_t time,
     (void)touch; (void)time;
     AuroraInput *in = data;
     if (!in->touching || in->finger != id) return;
-    in->tx = coord(x);
-    in->ty = coord(y);
+    in->tx = coord(in,x);
+    in->ty = coord(in,y);
     input_push(in, MOVE, in->tx, in->ty);
 }
 
@@ -120,8 +120,8 @@ static void enter(void *data, struct wl_pointer *p, uint32_t serial,
     (void)p; (void)serial;
     AuroraInput *in = data;
     in->inside = surface == in->surface;
-    in->px = coord(x);
-    in->py = coord(y);
+    in->px = coord(in,x);
+    in->py = coord(in,y);
 }
 
 static void leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface) {
@@ -134,8 +134,8 @@ static void leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_s
 static void pointer_move(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
     (void)p; (void)time;
     AuroraInput *in = data;
-    in->px = coord(x);
-    in->py = coord(y);
+    in->px = coord(in,x);
+    in->py = coord(in,y);
     if (in->pressed) input_push(in, MOVE, in->px, in->py);
 }
 
@@ -153,8 +153,8 @@ static void axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t dir, 
     AuroraInput *in = data;
     if (!in->inside || in->touching) return;
     input_push(in, MOVE, in->px, in->py);
-    input_push(in, 6, dir == WL_POINTER_AXIS_HORIZONTAL_SCROLL ? -coord(v) : 0,
-               dir == WL_POINTER_AXIS_VERTICAL_SCROLL ? -coord(v) : 0);
+    input_push(in, 6, dir == WL_POINTER_AXIS_HORIZONTAL_SCROLL ? -coord(in,v) : 0,
+               dir == WL_POINTER_AXIS_VERTICAL_SCROLL ? -coord(in,v) : 0);
 }
 
 static void capabilities(void *data, struct wl_seat *seat, uint32_t caps) {

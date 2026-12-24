@@ -1,8 +1,7 @@
 # Blood UI on Aurora OS
 
-`counter.blood` supplies the model, view, update and focused editor to
-`ui.aurora.run`. The runner drives a retained `ui.Scene` and uses a headless
-`ui.Window` to encode frames. The C host borrows each frame synchronously,
+`counter.blood` calls the standard `ui.run` with its model, view and update.
+The C host implements the single-window subset of `ui.WindowHost`, borrows each frame synchronously,
 draws it with EGL / GLES 3.0 and waits for Wayland input or a monotonic
 deadline. It follows [SaveGame's Aurora Godot port](https://github.com/savegame/godot/blob/4.7_auroraos/platform/linuxbsd/wayland/wayland_thread.cpp)
 for maximized `wl_shell` windows. The compositor's surface extension and
@@ -33,12 +32,14 @@ cmake --build host -j4
 
 `core.cmake` strips desktop link directives in a temporary copy of the
 workspace. The original Linux backend is untouched. The standalone GPU
-test needs no Blood archive:
+test needs no Blood archive. It checks gradients, shadows, clipping,
+alpha blending, a triangle, quadratic curve, arc and RGBA image lifecycle:
 
 ```sh
 cc -std=gnu11 -Wall -Wextra -Werror "$src/gles.c" "$src/smoke.c" \
   -lEGL -lGLESv2 -lwayland-egl -lwayland-client -o ./gles
 EGL_PLATFORM=surfaceless ./gles
+# On an Aurora session with WAYLAND_DISPLAY set, use ./gles --wayland.
 ```
 
 ## Regular RPM
@@ -96,8 +97,9 @@ Copy the signed x86_64 package to the emulator's Downloads directory.
 In an unlocked user session:
 
 ```sh
+rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-3.x86_64.rpm"
 gdbus call --system --dest ru.omp.APM --object-path /ru/omp/APM \
-  --method ru.omp.APM.Install "$HOME/Downloads/$(basename "$rpm")" '{}'
+  --method ru.omp.APM.Install "$rpm" '{}'
 # After APM reports success:
 XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=../../display/wayland-0 \
   EGL_PLATFORM=wayland /usr/bin/ru.kotdath.bloodcounter --wayland-test
@@ -111,11 +113,22 @@ should remain visible. Aurora 5.2.1.200 x86_64 uses Mesa llvmpipe here.
 
 ## Scope
 
-This adapter is separate from desktop `ui.run`. The sample host still
-selects the entry symbol, app ID and title. It assumes two pixels per
-point, one touch contact or left mouse button, and a single-line editor.
-Layout uses `OutlineText`; FreeType and HarfBuzz draw the actual glyphs.
-The renderer supports solid rounded rectangles, borders, indexed clips
-and atlas text (512 clips/runs combined, 4096 glyphs). It draws all quads
-before text. Mixed draw bands, images, icons, canvas, shadows, materials,
-hardware keyboard and accessibility integration remain outside this demo.
+For another app, supply `CORE_ARCHIVE`, `AURORA_APP_ID` and `AURORA_ENTRY`.
+The exported function takes `(width: f32, height: f32) -> u8` and calls
+`ui.run` with a title. The supplied RPM metadata and scripted input target
+the counter. Provide matching desktop and spec files for a different ID.
+
+The host handles one maximized window, one touch contact or left mouse
+button, wheel, system IME and hide/restore/close. Interactive scale uses
+the short edge divided by 360, clamped to 1–3, times the user zoom.
+Scripted tests use 2 px/pt. The IME cursor ABI carries selection offsets
+without surrounding text; predictive replacement is limited.
+
+FreeType and HarfBuzz provide measurement and atlas rendering. The GLES
+passes respect base/overlay draw bands: rounded fills, borders, gradients
+and shadows, triangles, uploaded RGBA images, strokes, Unicode icon
+fallbacks and text. Limits: 256 image slots, 512 clips/runs/icons combined,
+4096 glyphs per pass. Curved dash spacing uses the curve parameter and
+rounded shadows use a distance approximation. Glass, frost, custom materials,
+external textures, hardware keyboard, clipboard, accessibility and desktop
+multi-window services remain unsupported.

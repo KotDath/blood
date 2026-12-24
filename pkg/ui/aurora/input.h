@@ -3,6 +3,7 @@
 #include "../mac/ui_types.h"
 
 typedef struct {
+    float scale;
     struct wl_surface *surface;
     struct wl_seat *seat;
     struct wl_touch *touch;
