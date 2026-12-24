@@ -156,9 +156,11 @@ static void configure(void *data, struct wl_shell_surface *role, uint32_t edges,
     w->width = width;
     w->height = height;
     if (w->window) {
-        wl_egl_window_resize(w->window, width, height, 0, 0);
 #ifdef AURORA_APP
+        wl_egl_window_resize(w->window,w->input.surface_w,w->input.surface_h,0,0);
         if (!w->scripted) resize_scene(w);
+#else
+        wl_egl_window_resize(w->window, width, height, 0, 0);
 #endif
     }
 }
@@ -259,7 +261,11 @@ static bool open_window(Window *w) {
     }
 #endif
     if (wl_display_roundtrip(w->display) < 0) return false;
+#ifdef AURORA_APP
+    w->window=wl_egl_window_create(w->surface,w->input.surface_w,w->input.surface_h);
+#else
     w->window = wl_egl_window_create(w->surface, w->width, w->height);
+#endif
     return w->window != NULL;
 }
 
@@ -336,7 +342,7 @@ static bool live_host(uint64_t h) {
 
 static void release_graphics(Window *w) {
     if (w->fbo) glDeleteFramebuffers(1,&w->fbo);
-    if (w->color) glDeleteRenderbuffers(1,&w->color);
+    if (w->color) glDeleteTextures(1,&w->color);
     w->fbo=w->color=0;
     w->captured=false;
     if (w->text) aurora_text_destroy(w->text);
@@ -457,10 +463,13 @@ static bool begin_offscreen(Window *w,int width,int height) {
     if (!w->fbo) glGenFramebuffers(1,&w->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER,w->fbo);
     if (!w->color || w->frame_width!=width || w->frame_height!=height) {
-        if (!w->color) glGenRenderbuffers(1,&w->color);
-        glBindRenderbuffer(GL_RENDERBUFFER,w->color);
-        glRenderbufferStorage(GL_RENDERBUFFER,GL_RGBA8,width,height);
-        glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_RENDERBUFFER,w->color);
+        if (!w->color) glGenTextures(1,&w->color);
+        glBindTexture(GL_TEXTURE_2D,w->color);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glBindTexture(GL_TEXTURE_2D,0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,w->color,0);
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE || glGetError()) return false;
         w->frame_width=width;
         w->frame_height=height;
@@ -860,6 +869,11 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
         if (glGetError() || lit < 100) return false;
     }
     if (w->offscreen) return true;
+    if (w->input.transform) {
+        glBindFramebuffer(GL_FRAMEBUFFER,0);
+        if (!aurora_rotate(w->renderer,w->color,w->input.transform,w->input.surface_w,w->input.surface_h))
+            return false;
+    }
     ++w->frames;
     return !w->window || eglSwapBuffers(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW));
 }
@@ -882,7 +896,9 @@ uint64_t blood_ui_present_frame(uint64_t host,const QuadInst *q,uint64_t nq,cons
         w->width=content_width(w);
         w->height=content_height(w);
     }
-    if (w->offscreen && !begin_offscreen(w,w->width,w->height)) w->failed=true;
+    if (w->offscreen) {
+        if (!begin_offscreen(w,w->width,w->height)) w->failed=true;
+    } else if (w->input.transform && !begin_offscreen(w,width,height)) w->failed=true;
     if (!w->failed && !draw_frame(w,q,nq,r,nr,bytes,len,clips,nc,t,nt,s,ns,icons,ni,images,nm)) w->failed=true;
     w->captured=w->offscreen && !w->failed;
     glBindFramebuffer(GL_FRAMEBUFFER,0);
@@ -892,10 +908,35 @@ uint64_t blood_ui_present_frame(uint64_t host,const QuadInst *q,uint64_t nq,cons
     return (input_now()-start)/1000;
 }
 
+static bool rotation_test(AuroraQuads *q) {
+    // Six distinct pixels, indexed from the bottom left of the scene.
+    // Verify both dimensions, direction and every edge on the native target.
+    const uint8_t expected[4][6]={{0,1,2,3,4,5},{4,2,0,5,3,1},{5,4,3,2,1,0},{1,3,5,0,2,4}};
+    uint8_t src[6][4],dst[6][4];
+    for (int i=0;i<6;i++) for (int c=0;c<4;c++)
+        src[i][c]=c==3 || (i+1)&(1<<c) ? 255:0;
+    GLuint tex;
+    glGenTextures(1,&tex);
+    bool ok=true;
+    for (int t=0;t<4 && ok;t++) {
+        glBindTexture(GL_TEXTURE_2D,tex);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,t&1?2:3,t&1?3:2,0,GL_RGBA,GL_UNSIGNED_BYTE,src);
+        ok=aurora_rotate(q,tex,t,3,2);
+        glReadPixels(0,0,3,2,GL_RGBA,GL_UNSIGNED_BYTE,dst);
+        for (int i=0;i<6;i++) if (memcmp(dst[i],src[expected[t][i]],4)) ok=false;
+    }
+    glDeleteTextures(1,&tex);
+    return ok && !glGetError();
+}
+
 static bool windows_test(void) {
     uint64_t a=blood_ui_open(360,800,(const uint8_t *)"First",5,0);
     if (!a) return false;
     Window *root=active;
+    if (!rotation_test(root->renderer)) return false;
+    puts("PASS native pixel mapping: 0/90/180/270");
     glClearColor(0,0,1,1);
     glClear(GL_COLOR_BUFFER_BIT);
     if (!eglSwapBuffers(eglGetCurrentDisplay(),root->target)) return false;
@@ -1181,12 +1222,15 @@ int main(int argc, char **argv) {
     CHECK(aurora_quads_init(&q));
     if (bench) {
 #ifdef AURORA_APP
-        printf("Mode %dx%d, transform %d, EGL buffer %dx%d\n",
-               w.mode_width,w.mode_height,w.input.transform,w.width,w.height);
+        EGLint ew=0,eh=0;
+        CHECK(eglQuerySurface(d,surface,EGL_WIDTH,&ew) && eglQuerySurface(d,surface,EGL_HEIGHT,&eh));
+        printf("Mode %dx%d, transform %d, EGL buffer %dx%d, scene %dx%d\n",
+               w.mode_width,w.mode_height,w.input.transform,ew,eh,w.width,w.height);
+        CHECK(ew==w.input.surface_w && eh==w.input.surface_h);
 #endif
         CHECK(benchmark(&q,128,128,500));
 #ifdef AURORA_APP
-        CHECK(benchmark(&q,w.width,w.height,32));
+        CHECK(benchmark(&q,w.input.surface_w,w.input.surface_h,32));
         status=0;
         goto done;
 #endif
@@ -1250,7 +1294,7 @@ int main(int argc, char **argv) {
 done:
 #ifdef AURORA_APP
     if (w.fbo) glDeleteFramebuffers(1,&w.fbo);
-    if (w.color) glDeleteRenderbuffers(1,&w.color);
+    if (w.color) glDeleteTextures(1,&w.color);
     aurora_text_destroy(w.text);
 #ifdef AURORA_NGF
     feedback_close(w.feedback);

@@ -157,9 +157,10 @@ EGL_PLATFORM=surfaceless host/aurora-render-test --bench
 including a GPU synchronization per sample. It uses a 128×128 pbuffer.
 On the tablet, run the signed application's `--wayland-bench` from a
 developer shell with the same Wayland environment as `--wayland-test`.
-It prints the current mode, transform and buffer size, measures the 128×128
-viewport and repeats with 32 batches per sample at full buffer size. Times
-exclude swaps, compositor work, text and application updates.
+It prints the current mode, transform, EGL buffer and scene size, measures
+the 128×128 viewport and repeats with 32 batches per sample at native
+buffer size. Times exclude rotation, swaps, compositor work, text and
+application updates.
 The `windows` test (`--windows` on a host, `--wayland-windows` on Aurora)
 opens two surfaces, switches EGL targets, checks independent event queues,
 closes the first, checks a PNG from the second and rejects stale handles
@@ -316,8 +317,14 @@ clipboard (up to 1 MiB), system IME and hide/restore/close. Interactive scale us
 the short edge divided by 360, clamped to 1–3, times the user zoom.
 Scale is reduced to fit larger requested logical sizes. Apps opening with
 the supplied dimensions reflow on rotation. The first Wayland output's
-normal and quarter-turn transforms drive buffer size, input and IME cursor
-coordinates (requires compositor v2). Until a shell configure event arrives,
+normal and quarter-turn transforms drive layout, input and IME cursor
+coordinates (requires compositor v2). As in the Aurora Godot GLES port,
+the EGL window keeps its native dimensions. The shell receives the buffer
+transform, while GLES rotates the scene into that window. For nonzero turns
+the host reuses a texture-backed framebuffer and samples one texel per
+output pixel. The `windows` test checks all four orientations with six
+distinct pixels in a non-square image. Offscreen exports stay upright.
+Until a shell configure event arrives,
 the current output mode sizes the maximized surface. Some tablet compositors
 never send an initial configure. The staged runner extends a 16 ms poll
 to 500 ms when the scene has no pending work, animation or timer. Wayland,
