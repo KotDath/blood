@@ -585,7 +585,7 @@ test "alwaysinline closure thunk stays inline in every caller shard and hoists u
         compiler.shard_add_row(mut sh_b, compiler.decl_row("@egl_cl_hid", decl_hid.clone()))?
         compiler.shard_add_row(mut sh_b, compiler.glue_def_row(egl_mk_thunk("qfnthunk_local_ai", "alwaysinline ", "@egl_cl_hid")))?
         let (defs_b, _) = emit_extract_shard_glue(mut sh_b)
-        assert defs_b.len() == 0u64 && sh_b.definitions.contains("@qfnthunk_local_ai") && !sh_b.declares.contains("@qfnthunk_local_ai")
+        assert defs_b.len() == 0 && sh_b.definitions.contains("@qfnthunk_local_ai") && !sh_b.declares.contains("@qfnthunk_local_ai")
         let sh_b_ir = compiler.shard_finish(sh_b, compiler.ShardConfig { target: "x86_64-unknown-linux-gnu" })?
         assert sh_b_ir.contains("define linkonce_odr hidden fastcc i8 @qfnthunk_local_ai(")
 
@@ -594,7 +594,7 @@ test "alwaysinline closure thunk stays inline in every caller shard and hoists u
         compiler.shard_add_row(mut sh_c, compiler.decl_row("@egl_cl_hid", decl_hid))?
         compiler.shard_add_row(mut sh_c, compiler.glue_def_row(egl_mk_thunk("qfnthunk_local_ai", "alwaysinline ", "@egl_cl_hid")))?
         let (defs_c, sup_c) = emit_extract_shard_glue_all(mut sh_c)
-        assert defs_c.len() == 1u64 && !sh_c.definitions.contains("@qfnthunk_local_ai") && !sh_c.declares.contains("@qfnthunk_local_ai")
+        assert defs_c.len() == 1 && !sh_c.definitions.contains("@qfnthunk_local_ai") && !sh_c.declares.contains("@qfnthunk_local_ai")
         let pool = GluePool {}
         emit_record_glue_pool(mut pool, defs, sup)?
         emit_record_glue_pool(mut pool, defs_c, sup_c)?
@@ -602,9 +602,9 @@ test "alwaysinline closure thunk stays inline in every caller shard and hoists u
         assert pool.defs.contains("qfnthunk_ext_noinl")
         assert !pool.defs.contains("qfnthunk_ext_ai")
 
-        let glue_unit = emit_assemble_one_glue_shard(0u32, defs_c, pool.types, pool.decls, pool.attrs, "x86_64-unknown-linux-gnu", egl_emitter()?)?
+        let glue_unit = emit_assemble_one_glue_shard(0, defs_c, pool.types, pool.decls, pool.attrs, "x86_64-unknown-linux-gnu", egl_emitter()?)?
         assert glue_unit.ir.contains("define weak_odr hidden fastcc i8 @qfnthunk_local_ai(")
-        let hoisted_unit = emit_assemble_one_glue_shard(1u32, defs, pool.types, pool.decls, pool.attrs, "x86_64-unknown-linux-gnu", egl_emitter()?)?
+        let hoisted_unit = emit_assemble_one_glue_shard(1, defs, pool.types, pool.decls, pool.attrs, "x86_64-unknown-linux-gnu", egl_emitter()?)?
         assert hoisted_unit.ir.contains("define weak_odr hidden fastcc i8 @qfnthunk_ext_noinl(")
         compiler.ir_judge(cc, "egl_qfnthunk_shard", sh_ir)?
         compiler.ir_judge(cc, "egl_qfnthunk_shard_b", sh_b_ir)?
