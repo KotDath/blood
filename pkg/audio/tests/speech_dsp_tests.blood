@@ -105,6 +105,59 @@ test "ring push_overwrite keeps the newest pre-roll window" {
     assert out[0] == 12.0 && out[3] == 15.0
 }
 
+@budget(max_heap_allocs: 0)
+priv fn exercise_ring_zero_alloc(mut ring: Ring, input: [f32], mut output: [f32]) {
+    assert ring_next_pow2(0) == 1
+    assert ring_next_pow2(1) == 1
+    assert ring_next_pow2(5) == 8
+    assert ring_next_pow2(9) == 16
+    ring_write_split(mut ring, 6, input, 4)
+    ring_read_split(ring, 6, mut output, 4)
+    assert output[0] == input[0]
+    assert output[1] == input[1]
+    assert output[2] == input[2]
+    assert output[3] == input[3]
+    ring.clear()
+    assert ring.capacity() == 8
+    assert ring.len() == 0
+    assert ring.available() == 8
+    assert ring.is_empty()
+    let pushed = ring.push_bounded(input)
+    let overflowed = ring.push_bounded(input[0..2])
+    assert pushed == 8
+    assert overflowed == 0
+    assert ring.len() == 8
+    assert ring.available() == 0
+    assert !ring.is_empty()
+    let drained = ring.drain_into(mut output)
+    assert drained == 8
+    assert output[0] == input[0]
+    assert output[7] == input[7]
+    assert ring.is_empty()
+    assert ring.len() == 0
+    ring.push_overwrite(input)
+    assert ring.len() == 8
+    assert !ring.is_empty()
+    ring.push_overwrite(input[0..2])
+    let tail = ring.snapshot_tail(3, mut output)
+    assert tail == 3
+    assert output[0] == input[7]
+    assert output[1] == input[0]
+    assert output[2] == input[1]
+    assert ring.len() == 8
+    ring.clear()
+    assert ring.len() == 0
+    assert ring.is_empty()
+    assert ring.available() == 8
+}
+
+test "ring entry points perform zero heap allocations" {
+    let ring = Ring.new(8)
+    let input: [f32; 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    let output: [f32; 8] = [0.0; 8]
+    exercise_ring_zero_alloc(mut ring, input, mut output)
+}
+
 test "declick removes a wet tick over voicing in order of strength at both rates" {
     let rates: [u32; 2] = [16_000, 48_000]
     for rate in rates {
