@@ -1,0 +1,53 @@
+name: Aurora UI
+on:
+  workflow_dispatch:
+  push:
+    branches: [aurora/gles]
+    paths:
+      - '.github/workflows/aurora.yml'
+      - 'pkg/ui/**'
+      - 'apps/aurora/**'
+      - 'compiler/drive/cli_parse*'
+      - 'examples/aurora/**'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang
+      LIBGL_ALWAYS_SOFTWARE: '1'
+      EGL_PLATFORM: surfaceless
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install host libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libegl-dev libgles-dev libgl1-mesa-dri libwayland-dev \
+            libxkbcommon-dev libharfbuzz-dev libfreetype-dev libfontconfig-dev libpng-dev \
+            libdbus-1-dev fonts-dejavu-core fonts-noto-color-emoji
+      - name: Install pinned Blood
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=blood-0.0.22-linux-x86_64.tar.gz
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v0.0.22/$archive"
+          echo "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b  $archive" | sha256sum -c -
+          mkdir sdk
+          tar xf "$archive" -C sdk
+          chmod +x sdk/blood
+          echo "$PWD/sdk" >> "$GITHUB_PATH"
+      - name: Test CLI, input, clipboard, rendering and applications
+        run: |
+          blood test compiler/drive/cli_parse_tests.blood -k 'Aurora invokes'
+          blood test pkg/ui/aurora/
+          clang -std=c17 -Wall -Wextra -Werror -fsyntax-only $(pkg-config --cflags dbus-1) pkg/ui/aurora/feedback.c
+          blood run aurora.main -- examples/aurora/hello --host
+          blood run aurora.main -- examples/aurora/workout --host --emoji-font /usr/share/fonts/truetype/noto/NotoColorEmoji.ttf
+      - name: Cross-compile ARM64 Blood archive
+        run: |
+          cmake -DTARGET_CPU=arm64 -DAURORA_APP_DIR="$PWD/examples/aurora/hello" \
+            -DAURORA_TEST=ON -P pkg/ui/aurora/core.cmake
+          ar t app-arm64-*.a

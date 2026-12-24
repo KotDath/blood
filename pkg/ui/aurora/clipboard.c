@@ -11,12 +11,15 @@
 
 enum { LIMIT = 1024 * 1024 };
 static const char utf8[] = "text/plain;charset=utf-8", plain[] = "text/plain";
+static const char upper[] = "text/plain;charset=UTF-8", legacy[] = "UTF8_STRING";
 
 static void mime(void *data, struct wl_data_offer *offer, const char *type) {
     AuroraClipboard *c = data;
     if (offer != c->pending) return;
     if (!strcmp(type, utf8)) c->pending_type = utf8;
-    else if (!c->pending_type && !strcmp(type, plain)) c->pending_type = plain;
+    else if (c->pending_type!=utf8 && !strcmp(type,upper)) c->pending_type=upper;
+    else if ((!c->pending_type || c->pending_type==legacy) && !strcmp(type,plain)) c->pending_type=plain;
+    else if (!c->pending_type && !strcmp(type,legacy)) c->pending_type=legacy;
 }
 
 static void offered(void *data, struct wl_data_device *device, struct wl_data_offer *offer) {
@@ -120,7 +123,8 @@ static void *send_bytes(void *arg) {
 
 static void send_data(void *data, struct wl_data_source *src, const char *type, int fd) {
     AuroraClipboard *c = data;
-    if (src == c->source && (!strcmp(type, utf8) || !strcmp(type, plain)) &&
+    if (src == c->source && (!strcmp(type,utf8) || !strcmp(type,plain) ||
+        !strcmp(type,upper) || !strcmp(type,legacy)) &&
         fcntl(fd, F_SETFL, O_NONBLOCK) == 0) {
         Transfer *t = malloc(sizeof *t+c->length);
         if (t) {
@@ -170,8 +174,31 @@ uint64_t clipboard_write(AuroraClipboard *c, uint32_t serial, const uint8_t *tex
     wl_data_source_add_listener(src,&listener,c);
     wl_data_source_offer(src,utf8);
     wl_data_source_offer(src,plain);
+    wl_data_source_offer(src,upper);
+    wl_data_source_offer(src,legacy);
     wl_data_device_set_selection(c->device,src,serial);
     return 1;
+}
+
+static bool receive_text(AuroraClipboard *c,int fd,uint64_t deadline) {
+    size_t capacity=4096;
+    c->received=malloc(capacity);
+    while (c->received && c->received_len<=LIMIT && ready(fd,POLLIN,deadline)) {
+        if (c->received_len==capacity) {
+            capacity=capacity>=LIMIT ? LIMIT+1 : capacity*2;
+            uint8_t *next=realloc(c->received,capacity);
+            if (!next) break;
+            c->received=next;
+        }
+        ssize_t n=read(fd,c->received+c->received_len,capacity-c->received_len);
+        if (n<0 && errno==EINTR) continue;
+        if (!n && ui_utf8_clamp(c->received,c->received_len,c->received_len)==c->received_len)
+            return true;
+        if (n<=0) break;
+        c->received_len+=n;
+    }
+    forget_received(c);
+    return false;
 }
 
 uint64_t clipboard_read(AuroraClipboard *c, struct wl_display *d, uint8_t *out, uint64_t cap) {
@@ -186,21 +213,10 @@ uint64_t clipboard_read(AuroraClipboard *c, struct wl_display *d, uint8_t *out, 
         if (pipe2(fd,O_CLOEXEC)) return 0;
         wl_data_offer_receive(c->selection,c->type,fd[1]);
         close(fd[1]);
-        bool complete = false;
         uint64_t deadline = input_now()+250000000;
-        if (wl_display_flush(d)>=0) c->received = malloc(LIMIT+1);
-        while (c->received && c->received_len<=LIMIT && ready(fd[0],POLLIN,deadline)) {
-            ssize_t n = read(fd[0],c->received+c->received_len,LIMIT+1-c->received_len);
-            if (n<0 && errno==EINTR) continue;
-            if (!n) complete=true;
-            if (n<=0) break;
-            c->received_len+=n;
-        }
+        bool complete=wl_display_flush(d)>=0 && receive_text(c,fd[0],deadline);
         close(fd[0]);
-        if (!complete || ui_utf8_clamp(c->received,c->received_len,c->received_len)!=c->received_len) {
-            forget_received(c);
-            return 0;
-        }
+        if (!complete) return 0;
     }
     size_t n=c->received_len;
     if (!cap) return n;

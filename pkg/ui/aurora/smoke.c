@@ -12,6 +12,12 @@
 #include "wake.h"
 #include "../ui_ime.h"
 #include "clipboard.h"
+#ifdef AURORA_NGF
+typedef struct DBusConnection DBusConnection;
+DBusConnection *feedback_open(void);
+void feedback_close(DBusConnection *);
+bool feedback_play(DBusConnection *,uint64_t);
+#endif
 #include "text-input-v2.h"
 #include "surface.h"
 #include "../ui_host_abi.h"
@@ -35,6 +41,9 @@ typedef struct {
     struct wl_output *output;
     int output_transform;
     AuroraClipboard clipboard;
+#ifdef AURORA_NGF
+    DBusConnection *feedback;
+#endif
     bool responsive;
     float requested_width, requested_height;
     bool hidden, light;
@@ -93,20 +102,27 @@ static void ping(void *data, struct wl_shell_surface *role, uint32_t serial) {
 }
 
 #ifdef AURORA_APP
+static int content_width(const Window *w) { return w->width-w->input.left-w->input.right; }
+static int content_height(const Window *w) { return w->height-w->input.top-w->input.bottom; }
 static int visible_height(const Window *w) {
     int y=w->input.panel_y,h=w->input.panel_h;
-    if (h>0 && y>0 && y<w->height && h>=w->height-y-1) return y;
-    return w->height;
+    if (h>0 && y>w->input.top && y<w->height && h>=w->height-y-1)
+        return fminf(content_height(w),y-w->input.top);
+    return content_height(w);
 }
 
 static void resize_scene(void *owner) {
     Window *w=owner;
+#ifdef AURORA_INSETS
+    const int edges[4]={AURORA_INSETS};
+    input_insets(&w->input,edges,w->width,w->height);
+#endif
     float short_side=fminf(w->width,w->height);
     w->input.scale=w->scripted ? 2.f : fminf(3.f,fmaxf(1.f,short_side/360.f))*w->input.zoom;
     if (!w->responsive && w->requested_width && w->requested_height)
-        w->input.scale=fminf(w->input.scale,fminf(w->width/w->requested_width,w->height/w->requested_height)*w->input.zoom);
+        w->input.scale=fminf(w->input.scale,fminf(content_width(w)/w->requested_width,content_height(w)/w->requested_height)*w->input.zoom);
     if (w->text) ui_text_set_scale(aurora_fonts(w->text),w->input.scale);
-    if (w->opened) input_push(&w->input,2,lroundf(w->width*16.f/w->input.scale),
+    if (w->opened) input_push(&w->input,2,lroundf(content_width(w)*16.f/w->input.scale),
                                          lroundf(visible_height(w)*16.f/w->input.scale));
 }
 #endif
@@ -173,6 +189,7 @@ static void visibility(void *data, struct qt_extended_surface *surface, int32_t 
     w->hidden=state==0 || state==3;
     if (w->hidden) w->input.repeat_at=0;
     if (w->hidden) input_reset(&w->input);
+    if (w->hidden && w->text) aurora_evict_icon(w->text,NULL,0);
     input_push(&w->input, w->hidden ? 12 : 13, 0, 0);
     if (!w->hidden && w->opened) resize_scene(w);
 }
@@ -248,8 +265,12 @@ static bool live_host(uint64_t h);
 static const char sample[] = "Привет";
 
 uint64_t blood_ui_capabilities(void) {
-    return UI_CAP_IME | UI_CAP_TRIS | UI_CAP_ICONS | UI_CAP_LAYER_OVERLAY |
+    uint64_t caps=UI_CAP_IME | UI_CAP_TRIS | UI_CAP_ICONS | UI_CAP_LAYER_OVERLAY |
            UI_CAP_UI_SCALE | UI_CAP_EXTERNAL_TEX | UI_CAP_SHADER_RELOAD;
+#ifdef AURORA_NGF
+    if (active && active->feedback) caps|=UI_CAP_HAPTICS;
+#endif
+    return caps;
 }
 
 uint64_t blood_ui_reload_shaders(uint64_t h,const uint8_t *src,uint64_t len) {
@@ -276,7 +297,13 @@ uint64_t blood_ui_font(uint64_t host,uint64_t face,const uint8_t *spec,uint64_t 
     if (!host || face>=UI_FACE_SLOTS || weight>UINT32_MAX) return 0;
     return ui_text_register_face(aurora_fonts(((Window *)(uintptr_t)host)->text),face,spec,size,weight);
 }
-uint64_t blood_ui_haptic(uint64_t h,uint64_t k) { (void)h;(void)k;return 0; }
+uint64_t blood_ui_haptic(uint64_t h,uint64_t k) {
+#ifdef AURORA_NGF
+    return live_host(h) && !active->hidden && feedback_play(active->feedback,k);
+#else
+    (void)h;(void)k;return 0;
+#endif
+}
 uint64_t blood_ui_set_screen_share_private(uint64_t h,uint64_t v) { (void)h;(void)v;return 0; }
 uint64_t blood_ui_set_dock_icon_visible(uint64_t h,uint64_t v) { (void)h;(void)v;return 0; }
 uint64_t blood_ui_set_glass(uint64_t h,const GlassKnobs *k,uint64_t n) { (void)h;(void)k;(void)n;return 0; }
@@ -374,8 +401,8 @@ uint64_t blood_ui_window_display(uint64_t h,DisplayMetrics *out,uint64_t cap) {
     if (!live_host(h) || !out || !cap) return 0;
     float scale=active->input.scale;
     blood_f32x4 frame={0,0,active->width/scale,active->height/scale};
-    blood_f32x4 visible=frame;
-    visible[3]=visible_height(active)/scale;
+    blood_f32x4 visible={active->input.left/scale,active->input.top/scale,
+                         content_width(active)/scale,visible_height(active)/scale};
     *out=(DisplayMetrics){.frame=frame,.visible=visible,.scale=scale,
                           .flags=UI_DISPLAY_IS_PRIMARY|UI_DISPLAY_TOP_LEFT_ORIGIN};
     return 1;
@@ -389,8 +416,8 @@ uint64_t blood_ui_display_at_pointer(uint64_t h,DisplayMetrics *out,uint64_t cap
 uint64_t blood_ui_open(uint64_t width, uint64_t height, const uint8_t *title, uint64_t len, uint64_t kind) {
     if (!active || active->opened || (kind & UI_WINDOW_KIND_MASK) != UI_WINDOW_STANDARD) return 0;
     if (!width || !height || width>16384 || height>16384) return 0;
-    active->responsive=fabsf(width-active->width/active->input.scale)<1.f &&
-                       fabsf(height-active->height/active->input.scale)<1.f;
+    active->responsive=fabsf(width-content_width(active)/active->input.scale)<1.f &&
+                       fabsf(height-content_height(active)/active->input.scale)<1.f;
     active->requested_width=width;
     active->requested_height=height;
     resize_scene(active);
@@ -452,6 +479,8 @@ uint64_t blood_ui_set_ime_cursor(uint64_t host, const ImeCursor *c, uint64_t cou
     float scale=w->input.scale;
     if (w->input.ime && c->active) {
         int x=c->x*scale,y=c->y*scale,a=fmaxf(1,c->w*scale),b=fmaxf(1,c->h*scale);
+        x+=w->input.left;
+        y+=w->input.top;
         int sw=w->input.surface_w,sh=w->input.surface_h;
         switch (w->input.transform) {
             case 1: zwp_text_input_v2_set_cursor_rectangle(w->input.ime,y,sh-x-a,b,a); break;
@@ -521,7 +550,7 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
     const ClipRect *clips, size_t nc, const TriInst *tris, size_t nt,
     const StrokeInst *strokes, size_t ns, const IconRun *icons, size_t ni,
     const ImageInst *images, size_t nm) {
-    glViewport(0, 0, w->width, w->height);
+    glViewport(w->offscreen?0:w->input.left,w->offscreen?0:w->input.bottom,w->width,w->height);
     if (w->light) glClearColor(1,1,1,1);
     else glClearColor(0.01f, 0.02f, 0.035f, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -542,8 +571,9 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
         if (!(draw)) return false; \
     } \
 } while (0)
-    for (unsigned layer=0;layer<2;layer++) for (unsigned band=0;band<=255;band++) {
-        if (!ui_band_mask_has(mask[layer],band)) continue;
+    for (unsigned layer=0;layer<2;layer++) for (unsigned word=0;word<8;word++)
+    for (uint32_t bits=mask[layer][word];bits;bits&=bits-1) {
+        unsigned band=word*32+__builtin_ctz(bits);
         uint32_t key=(band<<8)|(layer<<2);
         SPANS(count,items[i].flags,aurora_quads_draw(w->renderer,items+start,i-start,clips,nc,width,height,scale));
         SPANS(nt,tris[i].meta[1],aurora_canvas_draw(w->renderer,tris+start,i-start,NULL,0,clips,nc,width,height,scale));
@@ -612,6 +642,9 @@ uint64_t blood_ui_present_frame(uint64_t host,const QuadInst *q,uint64_t nq,cons
     if (w->offscreen) {
         w->width=fmaxf(1,roundf(w->requested_width*w->input.scale));
         w->height=fmaxf(1,roundf(w->requested_height*w->input.scale));
+    } else {
+        w->width=content_width(w);
+        w->height=content_height(w);
     }
     if (w->offscreen && !begin_offscreen(w,w->width,w->height)) w->failed=true;
     if (!w->failed && !draw_frame(w,q,nq,r,nr,bytes,len,clips,nc,t,nt,s,ns,icons,ni,images,nm)) w->failed=true;
@@ -849,7 +882,12 @@ int main(int argc, char **argv) {
 #endif
     resize_scene(&w);
     active=&w;
-    uint8_t exit_code=AURORA_ENTRY(w.width / w.input.scale, w.height / w.input.scale);
+#ifdef AURORA_NGF
+    if (live) w.feedback=feedback_open();
+    if (live && w.scripted && w.feedback)
+        printf("NGF accepted: %d\n",feedback_play(w.feedback,UI_HAPTIC_LEVEL_CHANGE));
+#endif
+    uint8_t exit_code=AURORA_ENTRY(content_width(&w)/w.input.scale,content_height(&w)/w.input.scale);
     wake_close((uintptr_t)&w);
     active=NULL;
     if (exit_code) fprintf(stderr,"Blood exit code: %u\n",exit_code);
@@ -902,6 +940,9 @@ done:
     if (w.fbo) glDeleteFramebuffers(1,&w.fbo);
     if (w.color) glDeleteRenderbuffers(1,&w.color);
     aurora_text_destroy(w.text);
+#ifdef AURORA_NGF
+    feedback_close(w.feedback);
+#endif
 #endif
     if (q.program) aurora_quads_destroy(&q);
     if (d != EGL_NO_DISPLAY) {

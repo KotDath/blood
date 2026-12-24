@@ -57,5 +57,17 @@ int main(void) {
     down(&in,NULL,0,0,NULL,1,0,0);
     cancel(&in,NULL);
     CHECK(!in.touching && !in.pending_tap && !in.failed);
+    int edges[]={40,10,20,30};
+    for (int t=0;t<4;t++) {
+        in.transform=t;
+        input_insets(&in,edges,720,1600);
+        CHECK(in.top==edges[(4-t)%4] && in.left==edges[(7-t)%4]);
+        wl_fixed_t x=50*256,y=60*256;
+        position(&in,&x,&y);
+        const int xs[]={20,1520,660,20},ys[]={20,20,1520,660};
+        CHECK(x==xs[t]*256 && y==ys[t]*256);
+    }
+    input_insets(&in,edges,10,10);
+    CHECK(!in.left && !in.top && !in.right && !in.bottom);
     return 0;
 }

@@ -17,7 +17,28 @@ cp -r examples/aurora/hello ~/hello
 blood run aurora.main -- "$HOME/hello" --host
 blood run aurora.main -- examples/aurora/workout
 blood run aurora.main -- examples/aurora/workout --arch aarch64
+blood run aurora.main -- examples/aurora/hello --run
 ```
+
+The fork's compiler also accepts the Aurora target from a trusted checkout.
+Both shortcuts run the workspace's `aurora.main` package driver on the
+host. To try them without replacing the installed compiler:
+
+```sh
+blood build --dev blood.drive.main -o /tmp/blood-aurora
+/tmp/blood-aurora build --target aurora examples/aurora/hello
+/tmp/blood-aurora run --target aurora examples/aurora/hello
+/tmp/blood-aurora run --target aurora examples/aurora/workout -- --arch aarch64 --device tablet
+```
+
+`--install` submits the signed RPM to APM. `--run` also starts it via
+RuntimeManager and verifies the running application ID. The default SSH
+target is `defaultuser@localhost:2223` with the SDK emulator key. For
+hardware, set up an SSH alias with user, port and identity, verify the host
+key, and pass `--device ALIAS`. The driver checks the device architecture,
+active version, APM registration and pending upgrade status. Close the app
+before updating. Increment `release` when changing the app or backend:
+an already installed version is reused. No process is forcibly stopped.
 
 `blood run aurora.main -- --help` lists options. The Blood driver invokes
 `cmake -DAPP=examples/aurora/workout -P pkg/ui/aurora/build.cmake` with
@@ -29,9 +50,9 @@ in one invocation. Output: `$HOME/blood-apps/<arch>/` (`-DOUT=...`).
 Run builds sequentially per output directory and architecture.
 
 The RPM driver targets an x86_64 Linux host with Docker's default context,
-`rsvg-convert`, Bison, m4 and the Wayland XML (`-DTEXT_PROTOCOL=...`).
+`rsvg-convert`, Bison and m4.
 It expects `aurora-devkit:local` (`-DDEVKIT=...`) with CMake, Ninja,
-wayland-scanner, native SDK headers, `/opt/cross` for ARM64, rpmbuild,
+wayland-scanner, native SDK headers including libdbus-1, `/opt/cross` for ARM64, rpmbuild,
 rpmsign-external and rpm-validator. Dependencies are downloaded on first
 use (`-DDEPS=...` selects the archive cache). Only the offline signing
 container mounts the SDK signing directory (`-DKEYS=...`, default
@@ -45,6 +66,14 @@ for inertial scrolling on lists and two-finger UI zoom (75–160%).
 This delays taps until release and takes over vertical drags after eight
 points. Leave it off for custom drag controls. The RPM template assumes MIT-licensed application code and
 empty Aurora permissions; review these before distributing your own app.
+
+On devices with known cutouts, set `insets` in `app.json`, e.g.
+`"insets":[48,0,20,0]`. These are top, right, bottom and left physical
+pixels in the unrotated surface. The viewport, display metrics, input
+and IME caret rotate together. The keyboard and bottom inset overlap
+instead of adding together. Omit for a full surface. This is a fixed
+device profile; automatic cutout and status bar discovery is unavailable
+through the emulator's advertised Wayland interfaces.
 
 `examples/aurora/workout` uses the launcher name **Workout Native** and
 stores `~/.local/share/ru.kotdath/workoutnative/workout.json` separately
@@ -99,13 +128,15 @@ This API changes the quad material function only.
 ## Host tests
 
 Use Blood 0.0.22, CMake 3.18+, Clang, wayland-scanner and development files
-for EGL, GLES, Wayland client/EGL, xkbcommon, HarfBuzz, Fontconfig, libpng and FreeType. Set
-`TEXT_PROTOCOL` to an absolute path to `text-input-unstable-v2.xml` (for
-example from the QtWayland protocol data or Godot's Aurora port).
+for EGL, GLES, Wayland client/EGL, xkbcommon, HarfBuzz, Fontconfig, libpng and FreeType.
+The bundled `text-input-unstable-v2.xml` is the unmodified protocol from
+Qt 6.10.3's Wayland protocol data, with its license in the XML. Override
+`TEXT_PROTOCOL` only when testing another copy.
 
 ```sh
 blood test pkg/ui/aurora/
 src=$PWD/pkg/ui/aurora
+TEXT_PROTOCOL=$src/text-input-unstable-v2.xml
 out=$HOME/blood-gles-out
 mkdir -p "$out"
 cd "$out"
@@ -121,6 +152,8 @@ EGL_PLATFORM=surfaceless host/aurora-render-test --bench
 
 `--bench` measures 500 batches of 256 plain quads per sample after warmup,
 including a GPU synchronization per sample. It uses a 128×128 pbuffer.
+`aurora-clipboard-test` covers four UTF-8 MIME spellings, partial reads,
+the 1 MiB boundary, a stalled sender and truncated UTF-8.
 `aurora-input-test` replays contact IDs in both release orders, coordinate
 transforms, keyboard overlap changes, tap cancellation and fling decay.
 
@@ -266,7 +299,7 @@ the supplied dimensions reflow on rotation. The first Wayland output's
 normal and quarter-turn transforms drive buffer size, input and IME cursor
 coordinates (requires compositor v2). A docked bottom keyboard reduces
 the logical viewport and visible display bounds. Floating panels and
-system cutouts have no additional insets. The scripted counter test uses 2 px/pt.
+system cutouts have no automatic insets. The scripted counter test uses 2 px/pt.
 
 `View.text_field` keeps surrounding text private by default. For a public
 field, `ui.FieldSpec { share_ime_context: true }` allows the system IME to
@@ -289,6 +322,17 @@ Limits: 256 image slots, 64 external slots, 512 clips/runs/icons combined,
 rounded shadows use a distance approximation. Glass rims, glow and squircles
 use fragment shaders. Frost samples a snapshot taken before the quad batch.
 Clipboard persistence after the source exits depends on the compositor.
+RPM builds advertise `CAP_HAPTICS` when NGF owns its system bus name.
+Alignment, level change and generic feedback use the system drag-boundary,
+weak press and press events. Success indicates NGF accepted the event;
+the profile and device determine whether the user feels it.
+
+The 5.2.1.200 emulator exposes neither an AT-SPI bus nor an XDG desktop
+FileChooser portal. The Documents portal alone cannot show a picker.
+Aurora's documented [Pickers](https://developer.auroraos.ru/doc/5.2.0/software_development/reference/interface_and_interaction/pickers)
+and [SafeZoneRect](https://developer.auroraos.ru/doc/5.2.0/software_development/guides/qml/screen_insets)
+interfaces require Silica/QML. Keep accessibility disabled until there is
+a supported service for registering the accessible tree and its events.
 The ABI also includes optional operations that return unsupported, including
 native window glass, accessibility, global hotkeys and
 desktop multi-window services.

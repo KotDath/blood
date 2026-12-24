@@ -4,6 +4,16 @@ namespace blood.drive;
 /// `parse_args` with the interactive format, the third argument every test in this file passes.
 priv fn pa(args: Vec<str>) -> CliInvocation fails { CliError } { parse_args(args, DRIVE_DEFAULT_DB, blood.diag.RenderFormat.Tty)? }
 
+test "cli_parse: Aurora invokes the host package driver and deploys only on run" {
+    let b = pa(["build", "--target=aurora", "examples/aurora/hello"])?
+    assert b.cmd is Command.Run { target_entry, args, target, .. } &&
+        target_entry == "aurora.main" && target == "" && args.len() == 1u64 && args[0u64] == "examples/aurora/hello"
+    let r = pa(["run", "--target", "aurora", "app", "--", "--device", "tablet"])?
+    assert r.cmd is Command.Run { args, .. } && args.len() == 4u64 && args[1u64] == "--run" && args[3u64] == "tablet"
+    assert try { let _ = pa(["build","--target=aurora"])?; false } catch { _ => true }
+    assert try { let _ = pa(["run","--target=aurora","--symbols","app"])?; false } catch { _ => true }
+}
+
 /// `pa` with the failing `(verb, flag)` cell attached to the error, so a help-admission matrix
 /// failure names which advertised flag was refused instead of surfacing a bare parse error.
 priv fn pa_help_flag(verb: str, flag: str, argv: Vec<str>) -> CliInvocation fails { CliError } {

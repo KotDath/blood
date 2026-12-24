@@ -9,6 +9,12 @@ priv struct Options {
     priv arch: str
     @cli.Command(help: "Run host tests without Docker or signing keys")
     priv host: bool
+    @cli.Command(help: "Install the signed RPM through APM")
+    priv install: bool
+    @cli.Command(help: "Install and start through Aurora RuntimeManager")
+    priv run: bool
+    @cli.Command(help: "SSH configuration alias for a device (default: SDK emulator)")
+    priv device: Option<str>
     @cli.Command(help: "Output directory")
     priv out: Option<str>
     @cli.Command(help: "Directory with cached dependency archives")
@@ -30,6 +36,9 @@ priv fn build(opts: Options) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     std.sys.arg(mut cmd, "-DAPP=${opts.app}")
     std.sys.arg(mut cmd, "-DARCH=${opts.arch}")
     if opts.host { std.sys.arg(mut cmd, "-DHOST=ON") }
+    if opts.install || opts.run { std.sys.arg(mut cmd, "-DINSTALL_APP=ON") }
+    if opts.run { std.sys.arg(mut cmd, "-DSTART_APP=ON") }
+    if opts.device is .Some(alias) { std.sys.arg(mut cmd, "-DDEVICE=${alias}") }
     if opts.out is .Some(path) { std.sys.arg(mut cmd, "-DOUT=${path}") }
     if opts.deps is .Some(path) { std.sys.arg(mut cmd, "-DDEPS=${path}") }
     if opts.blood is .Some(path) { std.sys.arg(mut cmd, "-DBLOOD=${path}") }

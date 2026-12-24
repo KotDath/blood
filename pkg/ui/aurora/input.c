@@ -10,6 +10,15 @@
 
 // HostEvent coordinates are 1/16 pt; Wayland gives 1/256 px.
 static int32_t coord(const AuroraInput *in, wl_fixed_t x) { return x / (16.0 * in->scale); }
+void input_insets(AuroraInput *in,const int edges[4],int width,int height) {
+    int t=in->transform;
+    in->top=edges[(4-t)&3];
+    in->right=edges[(5-t)&3];
+    in->bottom=edges[(6-t)&3];
+    in->left=edges[(7-t)&3];
+    if (in->left+in->right>=width) in->left=in->right=0;
+    if (in->top+in->bottom>=height) in->top=in->bottom=0;
+}
 static void position(const AuroraInput *in, wl_fixed_t *x, wl_fixed_t *y) {
     wl_fixed_t a=*x,b=*y;
     int w=in->surface_w*256,h=in->surface_h*256;
@@ -18,6 +27,8 @@ static void position(const AuroraInput *in, wl_fixed_t *x, wl_fixed_t *y) {
         case 2: *x=w-a; *y=h-b; break;
         case 3: *x=b; *y=w-a; break;
     }
+    *x-=in->left*256;
+    *y-=in->top*256;
 }
 enum { MOVE = 3, DOWN = 4, UP = 5, BLUR = 12 };
 
