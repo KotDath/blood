@@ -935,7 +935,9 @@ fn scaled(st: ui.engine.StrokeInst, k: f32) -> ui.engine.StrokeInst {
     ui.engine.StrokeInst {
         ctrl: std.simd.f32x4.from_array([c[0] * k, c[1] * k, c[2] * m, c[3] * m])
         end_w: std.simd.f32x4.from_array([e[0] * k, e[1] * k, e[2] * k, e[3] * k])
-        arc: std.simd.f16x4.from_array([(a[0].to_f32() * k).to_f16(), (a[1].to_f32() * k).to_f16(), a[2], (a[3].to_f32() * k).to_f16()])
+        // arc.xy is the normalized [0, 1] trim window and arc.z is feather in pixels;
+        // only arc.w (dash period in points) scales spatially.
+        arc: std.simd.f16x4.from_array([a[0], a[1], a[2], half_nonneg(a[3].to_f32() * k).to_f16()])
         ..st
     }
 }

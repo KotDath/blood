@@ -1263,3 +1263,71 @@ test "canvas_finish guards node/from bounds and clamps oversized Ctx counters" {
     assert v.decl.canvases[0u64].from == 0u32 && v.decl.canvases[0u64].to == CTX_STROKES.to_u32()
     v.finish_build()
 }
+
+@derive(Copy)
+priv struct ScaledCanvasApp {
+    priv scale: f32,
+}
+
+priv fn scaled_canvas_draw(s: ScaledCanvasApp, mut v: ui.View<u64>) {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let full = StrokeStyle {
+        width: 4.0,
+        ink: white,
+        s0: 0.0,
+        s1: 1.0,
+        tail_feather_px: 6.0,
+        dash_period: 8.0,
+        dash_duty: 0.5,
+        caps: ui.CAP_DASH,
+    }
+    let partial = StrokeStyle { s0: 0.25, s1: 0.75, ..full }
+    let group = v.style(ui.Style { scale: s.scale })
+    v.col("group", ui.Box { style: group }, { mut v =>
+        v.canvas("c", ui.Size { w: 40.0, h: 40.0 }, { mut c, _ =>
+            c.line(Pt.new(2.0, 4.0), Pt.new(10.0, 4.0), full)
+            c.arc(Pt.new(12.0, 16.0), 8.0, 0.5, 1.5, partial)
+        })
+    })
+}
+
+test "scaled keeps normalized stroke trim window and clamps scaled dash period" {
+    let white = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    let scales: [f32; 2] = [0.5, 2.0]
+    for k in scales {
+        let app = ScaledCanvasApp { scale: k }
+        let w = ui.Scene.open<u64>(16u64, 200.0, 200.0)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let fb = ui.engine.FrameBuffers.new()
+        let _ = w.step_with(app, mut sh, ui.OutlineText {}, scaled_canvas_draw)
+        ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+        assert fb.strokes.len() == 2u64
+
+        // Full-window line: arc.xy stays [0, 1], feather stays 6 px, dash period and length scale.
+        let line_arc = std.simd.f16x4.to_array(fb.strokes[0u64].arc)
+        let line_end = std.simd.f32x4.to_array(fb.strokes[0u64].end_w)
+        assert line_arc[0u64].to_f32() == 0.0 && line_arc[1u64].to_f32() == 1.0
+        assert line_arc[2u64].to_f32() == 6.0 && line_arc[3u64].to_f32() == 8.0 * k
+        assert line_end[2u64] == 2.0 * k && line_end[3u64] == 8.0 * k
+
+        // Partial-window arc: trim and sweep angles stay unscaled; radius, length, dash scale.
+        let arc_ctrl = std.simd.f32x4.to_array(fb.strokes[1u64].ctrl)
+        let arc_end = std.simd.f32x4.to_array(fb.strokes[1u64].end_w)
+        let arc_win = std.simd.f16x4.to_array(fb.strokes[1u64].arc)
+        assert arc_ctrl[2u64] == 0.5 && arc_ctrl[3u64] == 1.5
+        assert arc_end[0u64] == 8.0 * k && arc_end[3u64] == 8.0 * k
+        assert arc_win[0u64].to_f32() == 0.25 && arc_win[1u64].to_f32() == 0.75
+        assert arc_win[2u64].to_f32() == 6.0 && arc_win[3u64].to_f32() == 8.0 * k
+    }
+
+    // Scaling a large finite dash period saturates to the finite f16 ceiling instead of Inf.
+    let big = ui.engine.stroke_inst(
+        0.0, 0.0, 5.0, 0.0, 10.0, 0.0,
+        1.0, 10.0, 0.25, 0.75, 4.0, 40000.0,
+        128u32, ui.engine.STROKE_LINE, ui.CAP_DASH, white, 1.0, ui.engine.NO_CLIP,
+    )
+    let big_arc = std.simd.f16x4.to_array(scaled(big, 2.0).arc)
+    assert big_arc[0u64].to_f32() == 0.25 && big_arc[1u64].to_f32() == 0.75
+    assert big_arc[2u64].to_f32() == 4.0 && big_arc[3u64].to_f32() == ui.PAINT_HALF_MAX
+}
