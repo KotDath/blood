@@ -1,0 +1,21 @@
+namespace ui.aurora
+
+test "outside clicks do nothing and ten clicks on plus wrap the digit" {
+    let scene = ui.Scene.open<Msg>(32, 360.0, 640.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let count = 0u64
+    let now = 0u64
+    for click in 0u64..11u64 {
+        let y: i32 = if click == 0 { 100 } else { 240 }
+        for kind in [ui.engine.EV_TICK, ui.engine.EV_DOWN, ui.engine.EV_UP] {
+            let ev = ui.engine.HostEvent { kind, mods: 0, a: 180 * 16, b: y * 16, t_ns: now }
+            assert ui.engine.route_event_tick_with(ev, mut scene, mut count, draw, update)
+            let _ = ui.engine.dispatch_host_event_with(ev, mut scene, mut count, draw, update)
+            let _ = scene.step_with(count, mut shell, ui.OutlineText {}, draw)
+            assert shell.core.fb.quads.len() == 10u64
+            now += 16000000u64
+        }
+        assert count == click % 10u64
+    }
+}

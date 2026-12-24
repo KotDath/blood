@@ -1,0 +1,142 @@
+#include "input.h"
+#include <time.h>
+
+// HostEvent coordinates are 1/16 pt, Wayland gives 1/256 px at 2 px/pt.
+static int32_t coord(wl_fixed_t x) { return x / 32; }
+enum { MOVE = 3, DOWN = 4, UP = 5, BLUR = 12 };
+
+void input_push(AuroraInput *in, uint32_t kind, int32_t x, int32_t y) {
+    const unsigned cap = sizeof in->queue / sizeof in->queue[0];
+    unsigned tail = (in->head + in->length) % cap;
+    if (kind == MOVE && in->length && in->queue[(tail + cap - 1) % cap].kind == MOVE)
+        tail = (tail + cap - 1) % cap;
+    else if (in->length == cap) {
+        in->failed = true;
+        return;
+    } else ++in->length;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    in->queue[tail] = (HostEvent){.kind = kind, .a = x, .b = y,
+        .t_ns = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec};
+}
+
+int input_next(AuroraInput *in, struct wl_display *display, HostEvent *ev) {
+    while (!in->length && !in->failed)
+        if (!display || wl_display_dispatch(display) < 0) return -1;
+    if (in->failed) return -1;
+    *ev = in->queue[in->head];
+    in->head = (in->head + 1) % (sizeof in->queue / sizeof in->queue[0]);
+    --in->length;
+    return 0;
+}
+
+static void down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time,
+                 struct wl_surface *surface, int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    (void)touch; (void)serial; (void)time;
+    AuroraInput *in = data;
+    if (surface != in->surface || in->touching || in->pressed) return;
+    in->finger = id;
+    in->touching = true;
+    in->tx = coord(x);
+    in->ty = coord(y);
+    input_push(in, DOWN, in->tx, in->ty);
+}
+
+static void motion(void *data, struct wl_touch *touch, uint32_t time,
+                   int32_t id, wl_fixed_t x, wl_fixed_t y) {
+    (void)touch; (void)time;
+    AuroraInput *in = data;
+    if (!in->touching || in->finger != id) return;
+    in->tx = coord(x);
+    in->ty = coord(y);
+    input_push(in, MOVE, in->tx, in->ty);
+}
+
+static void up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t time, int32_t id) {
+    (void)touch; (void)serial; (void)time;
+    AuroraInput *in = data;
+    if (!in->touching || in->finger != id) return;
+    in->touching = false;
+    input_push(in, UP, in->tx, in->ty);
+}
+
+static void cancel(void *data, struct wl_touch *touch) {
+    (void)touch;
+    AuroraInput *in = data;
+    if (in->touching) input_push(in, BLUR, 0, 0);
+    in->touching = false;
+}
+
+static void frame(void *data, struct wl_touch *touch) { (void)data; (void)touch; }
+
+static void enter(void *data, struct wl_pointer *p, uint32_t serial,
+                  struct wl_surface *surface, wl_fixed_t x, wl_fixed_t y) {
+    (void)p; (void)serial;
+    AuroraInput *in = data;
+    in->inside = surface == in->surface;
+    in->px = coord(x);
+    in->py = coord(y);
+}
+
+static void leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *surface) {
+    (void)p; (void)serial; (void)surface;
+    AuroraInput *in = data;
+    if (in->pressed) input_push(in, BLUR, 0, 0);
+    in->pressed = in->inside = false;
+}
+
+static void pointer_move(void *data, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
+    (void)p; (void)time;
+    AuroraInput *in = data;
+    in->px = coord(x);
+    in->py = coord(y);
+    if (in->pressed) input_push(in, MOVE, in->px, in->py);
+}
+
+static void button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t time,
+                   uint32_t code, uint32_t state) {
+    (void)p; (void)serial; (void)time;
+    AuroraInput *in = data;
+    if (!in->inside || in->touching || code != 0x110) return; // BTN_LEFT
+    in->pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    input_push(in, in->pressed ? DOWN : UP, in->px, in->py);
+}
+
+static void axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t dir, wl_fixed_t v) {
+    (void)data; (void)p; (void)time; (void)dir; (void)v;
+}
+
+static void capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
+    AuroraInput *in = data;
+    static const struct wl_touch_listener fingers = {
+        .down = down, .motion = motion, .up = up, .cancel = cancel, .frame = frame};
+    static const struct wl_pointer_listener mouse = {
+        .enter = enter, .leave = leave, .motion = pointer_move, .button = button, .axis = axis};
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !in->touch) {
+        in->touch = wl_seat_get_touch(seat);
+        if (!in->touch || wl_touch_add_listener(in->touch, &fingers, in)) in->failed = true;
+    } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && in->touch) {
+        cancel(in, in->touch);
+        wl_touch_destroy(in->touch);
+        in->touch = NULL;
+    }
+    if ((caps & WL_SEAT_CAPABILITY_POINTER) && !in->pointer) {
+        in->pointer = wl_seat_get_pointer(seat);
+        if (!in->pointer || wl_pointer_add_listener(in->pointer, &mouse, in)) in->failed = true;
+    } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && in->pointer) {
+        leave(in, in->pointer, 0, in->surface);
+        wl_pointer_destroy(in->pointer);
+        in->pointer = NULL;
+    }
+}
+
+void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id) {
+    static const struct wl_seat_listener listener = {.capabilities = capabilities};
+    in->seat = wl_registry_bind(reg, id, &wl_seat_interface, 1);
+    if (!in->seat || wl_seat_add_listener(in->seat, &listener, in)) in->failed = true;
+}
+
+void input_close(AuroraInput *in) {
+    capabilities(in, in->seat, 0);
+    if (in->seat) wl_seat_destroy(in->seat);
+}

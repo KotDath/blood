@@ -1,0 +1,12 @@
+Package {
+    name: "ui.aurora"
+    caps: []
+    deps: [Dep { name: "ui", allow_ffi: true }]
+    ffi: .Some { value: Ffi {
+        symbols: ["blood_aurora_*"]
+    } }
+    batches: [
+        Batch { name: "ui.aurora", include: ["pkg/ui/aurora/*.blood"], exclude: ["pkg/ui/aurora/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/ui/aurora/*_tests.blood"] }
+    ]
+}

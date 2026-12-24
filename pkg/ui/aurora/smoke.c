@@ -5,6 +5,9 @@
 #include <wayland-egl.h>
 #include <stdio.h>
 #include <string.h>
+#ifdef AURORA_COUNTER
+#include "input.h"
+#endif
 
 typedef struct {
     struct wl_display *display;
@@ -15,6 +18,12 @@ typedef struct {
     struct wl_shell_surface *role;
     struct wl_egl_window *window;
     int width, height;
+#ifdef AURORA_COUNTER
+    AuroraInput input;
+    AuroraQuads *renderer;
+    bool scripted;
+    int step;
+#endif
 } Window;
 
 static void global(void *data, struct wl_registry *reg, uint32_t id,
@@ -25,6 +34,10 @@ static void global(void *data, struct wl_registry *reg, uint32_t id,
         w->compositor = wl_registry_bind(reg, id, &wl_compositor_interface, 1);
     if (!strcmp(name, "wl_shell") && !w->shell)
         w->shell = wl_registry_bind(reg, id, &wl_shell_interface, 1);
+#ifdef AURORA_COUNTER
+    if (!w->scripted && !strcmp(name, "wl_seat") && !w->input.seat)
+        input_bind(&w->input, reg, id);
+#endif
 }
 
 static void removed(void *data, struct wl_registry *reg, uint32_t id) {
@@ -43,7 +56,12 @@ static void configure(void *data, struct wl_shell_surface *role, uint32_t edges,
     if (width <= 0 || height <= 0) return;
     w->width = width;
     w->height = height;
-    if (w->window) wl_egl_window_resize(w->window, width, height, 0, 0);
+    if (w->window) {
+        wl_egl_window_resize(w->window, width, height, 0, 0);
+#ifdef AURORA_COUNTER
+        if (!w->scripted) input_push(&w->input, 2, width * 8, height * 8);
+#endif
+    }
 }
 
 static void popup_done(void *data, struct wl_shell_surface *role) {
@@ -60,6 +78,9 @@ static bool open_window(Window *w) {
         wl_display_roundtrip(w->display) < 0 || !w->compositor || !w->shell) return false;
     w->surface = wl_compositor_create_surface(w->compositor);
     if (!w->surface) return false;
+#ifdef AURORA_COUNTER
+    w->input.surface = w->surface;
+#endif
     w->role = wl_shell_get_shell_surface(w->shell, w->surface);
     if (!w->role || wl_shell_surface_add_listener(w->role, &events, w) < 0) return false;
     wl_shell_surface_set_title(w->role, "Blood GLES smoke");
@@ -70,6 +91,9 @@ static bool open_window(Window *w) {
 }
 
 static void close_window(Window *w) {
+#ifdef AURORA_COUNTER
+    input_close(&w->input);
+#endif
     if (w->window) wl_egl_window_destroy(w->window);
     if (w->role) wl_shell_surface_destroy(w->role);
     if (w->surface) wl_surface_destroy(w->surface);
@@ -79,6 +103,36 @@ static void close_window(Window *w) {
     if (w->display) wl_display_disconnect(w->display);
 }
 
+#ifdef AURORA_COUNTER
+extern int32_t blood_aurora_counter(uint64_t host, float width, float height);
+
+// Synchronous callback: the borrowed frame expires when we return to Blood.
+int32_t blood_aurora_present(uint64_t host, const QuadInst *items, size_t count, HostEvent *next) {
+    Window *w = (Window *)(uintptr_t)host;
+    glViewport(0, 0, w->width, w->height);
+    glClearColor(0.01f, 0.02f, 0.035f, 1);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (!aurora_quads_draw(w->renderer, items, count, w->width / 2.f, w->height / 2.f, 2)) {
+        fprintf(stderr, "failed to draw %zu Blood quads\n", count);
+        return -1;
+    }
+    if (w->scripted) {
+        // The top segment is lit for zero, dark for one. The right stays lit.
+        GLubyte top[4], right[4];
+        glReadPixels(w->width / 2, w->height - 89, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, top);
+        glReadPixels(w->width / 2 + 60, w->height - 145, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, right);
+        printf("frame %d: %zu quads, green(top/right) = %u/%u\n", w->step, count, top[1], right[1]);
+        if (glGetError() || count != 10 || right[1] < 180 ||
+            (w->step == 2 ? top[1] > 40 : top[1] < 180)) return -1;
+    }
+    if (w->window && !eglSwapBuffers(eglGetCurrentDisplay(), eglGetCurrentSurface(EGL_DRAW))) return -1;
+    if (w->scripted) {
+        if (w->step == 2) return 1;
+        input_push(&w->input, w->step++ ? 5 : 4, w->width * 4, 240 * 16);
+    }
+    return input_next(&w->input, w->display, next);
+}
+#else
 static bool pixel(int x, int y, int height, int red, int green) {
     GLubyte rgba[4] = {0};
     glReadPixels(x, height - 1 - y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
@@ -114,11 +168,18 @@ static bool frame(const AuroraQuads *q, int width, int height) {
            pixel(36, 32, height, 255, 0) && pixel(48, 32, height, 128, 128) &&
            pixel(48, 90, height, 0, 0);
 }
+#endif
 
 int main(int argc, char **argv) {
+#ifdef AURORA_COUNTER
+    bool live = argc == 1 || (argc == 2 && !strcmp(argv[1], "--wayland-test"));
+    if (!live && (argc != 2 || strcmp(argv[1], "--test"))) return 2;
+    Window w = {.width = 720, .height = 1600, .scripted = argc == 2};
+#else
     bool live = argc == 2 && !strcmp(argv[1], "--wayland");
     if (argc != 1 && !live) return 2;
     Window w = {.width = 128, .height = 128};
+#endif
     EGLDisplay d = EGL_NO_DISPLAY;
     EGLContext ctx = EGL_NO_CONTEXT;
     EGLSurface surface = EGL_NO_SURFACE;
@@ -147,6 +208,11 @@ int main(int argc, char **argv) {
     CHECK(eglMakeCurrent(d, surface, surface, ctx));
     printf("%s / %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
     CHECK(aurora_quads_init(&q));
+#ifdef AURORA_COUNTER
+    w.renderer = &q;
+    CHECK(blood_aurora_counter((uintptr_t)&w, w.width / 2.f, w.height / 2.f) == 1);
+    if (w.scripted) puts("PASS Blood counter: 0 -> 1");
+#else
     for (int i = 0; i < (live ? 3 : 1); ++i) {
         CHECK(frame(&q, w.width, w.height));
         if (live) {
@@ -155,6 +221,7 @@ int main(int argc, char **argv) {
         }
     }
     printf("PASS %dx%d: scale, corners, clipping, blending\n", w.width, w.height);
+#endif
     status = 0;
 done:
     if (q.program) aurora_quads_destroy(&q);

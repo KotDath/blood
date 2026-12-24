@@ -7,11 +7,53 @@ The pass changes GL program, VAO, array buffer and blending state.
 
 Supported: plain solid fills, four corner radii, inline rectangular clips,
 point-to-pixel scale and premultiplied alpha. Nonzero kind, flags, border
-or shadow reject the batch. The smoke executable supplies its own fixtures.
-There is no `ui.run` integration, text, input or application packaging yet.
-The Linux wgpu host is unchanged.
+or shadow reject the batch. The Linux wgpu host is unchanged.
 
-## Run from the repository root
+## Blood counter
+
+`counter.blood` runs a retained `ui.Scene` with a headless `ui.Window` for
+frame encoding. The synchronous C host renders its borrowed quad slice and
+returns the next input event. A single contact or left mouse button drives
+`on_click`; tapping plus advances the seven-segment digit modulo ten.
+The demo assumes two pixels per point. It has no font rendering, keyboard,
+generic `ui.run` adapter, animation timer, or RPM packaging yet.
+
+With Blood 0.0.22 and CMake 3.18+, start in the repository root:
+
+```sh
+blood test pkg/ui/aurora/
+src=$PWD/pkg/ui/aurora
+mkdir -p "$HOME/blood-gles-out"
+cd "$HOME/blood-gles-out"
+cmake -DTARGET_CPU=x64 -P "$src/core.cmake"
+```
+
+Use `arm64` for AArch64. The script stages the Blood sources with desktop
+link directives omitted from the copied UI manifest. It prints an archive
+path containing the content hash. Set `archive` to that exact path. Use
+the matching Aurora SDK build shell with `src` and `archive` available on
+the shared filesystem, or the Linux host compiler for the local test:
+
+```sh
+cc -std=gnu11 -Wall -Wextra -Werror -DAURORA_COUNTER \
+  "$src/gles.c" "$src/input.c" "$src/smoke.c" "$archive" \
+  -lEGL -lGLESv2 -lwayland-egl -lwayland-client -lm -pthread -o blood-counter
+EGL_PLATFORM=surfaceless ./blood-counter --test
+```
+
+Copy the target executable to `/tmp/blood-counter` on Aurora. Run in an
+unlocked user session. Omit `--wayland-test` to interact until interrupted.
+
+```sh
+XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=../../display/wayland-0 \
+  EGL_PLATFORM=wayland /tmp/blood-counter --wayland-test
+```
+
+Both automated modes inject down/up events into the host queue and check
+segment pixels before and after the click. Test the Wayland seat separately
+by tapping the button in interactive mode.
+
+## Standalone renderer test from the repository root
 
 Install development headers for EGL, GLES, wayland-client and wayland-egl.
 With Mesa on Linux:

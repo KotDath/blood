@@ -1,0 +1,65 @@
+namespace ui.aurora
+
+priv extern service Display {
+    fn present(host: u64, quads: [ui.engine.QuadInst], mut next: ui.engine.HostEvent) -> i32 = "blood_aurora_present"
+}
+
+@derive(Copy)
+priv enum Msg { Increment }
+
+// Seven segments, clockwise from the top, then the middle bar.
+priv fn digit(count: u64, mut v: ui.View<Msg>) {
+    let masks: [u8; 10] = [63, 6, 91, 79, 102, 109, 125, 7, 127, 111]
+    let bars = [
+        ui.Rect.new(0.0, -56.0, 52.0, 10.0), ui.Rect.new(30.0, -28.0, 10.0, 48.0),
+        ui.Rect.new(30.0, 28.0, 10.0, 48.0), ui.Rect.new(0.0, 56.0, 52.0, 10.0),
+        ui.Rect.new(-30.0, 28.0, 10.0, 48.0), ui.Rect.new(-30.0, -28.0, 10.0, 48.0),
+        ui.Rect.new(0.0, 0.0, 52.0, 10.0),
+    ]
+    for i in 0u64..7u64 {
+        let lit = (masks[count].to_u64() & (1u64 << i)) != 0u64
+        let _ = v.paint_rect(ui.PaintRect {
+            at: bars[i], pin_x: .Center, pin_y: .Center, radius: 5.0
+            fill: if lit { ui.Color.srgb(112, 240, 194, 1.0) } else { ui.Color.srgb(24, 38, 48, 1.0) }
+        })
+    }
+}
+
+priv fn draw(count: u64, mut v: ui.View<Msg>) {
+    let blue = v.style(ui.Style { bg: .Some(ui.Color.srgb(48, 112, 224, 1.0)), radius: 20.0 })
+    v.col("root", ui.Box { h: .Fill, align: .Center }, |mut v| {
+        v.row("display", ui.Box { h: .Fixed(200.0) }, |mut v| { digit(count, mut v) })
+        v.row("increment", ui.Box { w: .Fixed(144.0), h: .Fixed(80.0), style: blue }, |mut v| {
+            v.on_click(Msg.Increment)
+            for bar in [ui.Rect.new(0.0, 0.0, 32.0, 6.0), ui.Rect.new(0.0, 0.0, 6.0, 32.0)] {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: bar, pin_x: .Center, pin_y: .Center, radius: 3.0
+                    fill: ui.Color.srgb(255, 255, 255, 1.0)
+                })
+            }
+        })
+    })
+}
+
+priv fn update(mut count: u64, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Increment => { count = (count + 1u64) % 10u64 }
+    }
+    cmds
+}
+
+@export("blood_aurora_counter")
+pub fn counter(host: u64, width: f32, height: f32) -> i32 needs { Display } {
+    let scene = ui.Scene.open<Msg>(32, width, height)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let count = 0u64
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0, a: 0, b: 0, t_ns: 0 }
+    loop {
+        if !ui.engine.route_event_tick_with(ev, mut scene, mut count, draw, update) { return 1 }
+        let _ = ui.engine.dispatch_host_event_with(ev, mut scene, mut count, draw, update)
+        let _ = scene.step_with(count, mut shell, ui.OutlineText {}, draw)
+        let status = Display.present(host, shell.core.fb.quads.view_of(), mut ev)
+        if status != 0 { return status }
+    }
+}
