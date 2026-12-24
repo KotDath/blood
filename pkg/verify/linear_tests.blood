@@ -1098,3 +1098,54 @@ test "out-of-range strict replay draw skips Model.step on index 0" {
     assert trap_spec.try_linearizable(move calls, name: "trap_oor", replay: tok)
         is verify.Proof.Unknown { reason: verify.UnknownReason.DriftedReplay, .. }
 }
+
+test "max_configs is shared across independent keys, frontier, shrink, and coupled roots" {
+    let key0: Vec<verify.Call<Add>> = [
+        call<Add>(0u16, 0u64, 1u64, 0u64, Add { got: 0u64 }),
+        call<Add>(0u16, 2u64, 3u64, 0u64, Add { got: 1u64 }),
+        call<Add>(0u16, 4u64, 5u64, 0u64, Add { got: 2u64 }),
+    ]
+    let key1: Vec<verify.Call<Add>> = [
+        call<Add>(1u16, 10u64, 11u64, 1u64, Add { got: 0u64 }),
+        call<Add>(1u16, 12u64, 13u64, 1u64, Add { got: 1u64 }),
+        call<Add>(1u16, 14u64, 15u64, 1u64, Add { got: 2u64 }),
+    ]
+    assert ctr_spec().try_linearizable(key0.clone(), name: "k0", max_configs: 4u64)
+        is verify.Proof.Proved { stats: verify.ProofStats.Linear { configs: 3u64, .. } }
+    assert ctr_spec().try_linearizable(key1.clone(), name: "k1", max_configs: 4u64)
+        is verify.Proof.Proved { stats: verify.ProofStats.Linear { configs: 3u64, .. } }
+    let both: Vec<verify.Call<Add>> = key0
+    for c in key1 { both.push(c) }
+    assert ctr_spec().try_linearizable(both.clone(), name: "both_tight", max_configs: 4u64)
+        is verify.Proof.Unknown { reason: verify.UnknownReason.BudgetExceeded, .. }
+    assert ctr_spec().try_linearizable(both, name: "both_ok", max_configs: 6u64)
+        is verify.Proof.Proved { stats: verify.ProofStats.Linear { calls: 6u64, configs: 6u64, keys: 2u32 } }
+
+    // Violating history: tight shared max_configs still returns Violated and stops shrinking early.
+    let bad: Vec<verify.Call<Add>> = adds(12u64, .Some(6u64))
+    let tight: verify.Proof<verify.Call<Add>> = ctr_spec().try_linearizable(bad.clone(), name: "shr_tight", max_configs: 20u64, shrink_replays: 64u64)
+    let verify.Proof.Violated { witness: verify.Witness.Tape { witness: tw }, .. } = tight else { assert false; return }
+    assert tw.shrink.stopped && tw.shrink.replays < 64u64
+
+    let full: verify.Proof<verify.Call<Add>> = ctr_spec().try_linearizable(bad, name: "shr_full", max_configs: 100_000u64, shrink_replays: 64u64)
+    let verify.Proof.Violated { witness: verify.Witness.Tape { witness: fw }, .. } = full else { assert false; return }
+    assert !fw.shrink.stopped && fw.origin is verify.WitnessOrigin.Trial { steps: .Some(2u64), .. }
+
+    // Coupled multi-root components share the root budget (4 roots and 3 configs each).
+    let comp_a: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(0u16, 0u64, 10u64, 0u64, RegOp.Read { v: 10u64 }),
+        call<RegOp>(0u16, 0u64, 10u64, 1u64, RegOp.Read { v: 10u64 }),
+    ]
+    let comp_b: Vec<verify.Call<RegOp>> = [
+        call<RegOp>(1u16, 20u64, 30u64, 2u64, RegOp.Read { v: 10u64 }),
+        call<RegOp>(1u16, 20u64, 30u64, 3u64, RegOp.Read { v: 10u64 }),
+    ]
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(comp_a.clone(), name: "ca", max_configs: 4u64, shrink_replays: 0u64))
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(comp_b.clone(), name: "cb", max_configs: 4u64, shrink_replays: 0u64))
+    let coupled_both: Vec<verify.Call<RegOp>> = comp_a
+    for c in comp_b { coupled_both.push(c) }
+    // 6 covers 3 + 3 entered configs, so only the shared 4 + 4 = 8 root budget rejects it.
+    assert multi_init_spec().try_linearizable(coupled_both.clone(), name: "cab_tight", max_configs: 6u64, shrink_replays: 0u64)
+        is verify.Proof.Unknown { reason: verify.UnknownReason.BudgetExceeded, .. }
+    assert lin_proved<RegOp>(multi_init_spec().try_linearizable(coupled_both, name: "cab_ok", max_configs: 8u64, shrink_replays: 0u64))
+}
