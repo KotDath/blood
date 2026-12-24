@@ -781,6 +781,10 @@ pub fn render_param_aliased(pa: ParamAbi, site: AbiSite, alias: PtrAlias, escape
     }
 }
 
+/// Read-only non-`sret` signatures at or above this byte size omit `dereferenceable(N)` so LLVM
+/// does not speculatively hoist cold field loads across branches and spill them in the prologue.
+priv const READONLY_DEREF_LIMIT: u64 = 64u64
+
 @derive(Copy)
 priv enum PtrNullability { NonNull, Nullable }
 
@@ -791,14 +795,17 @@ priv fn ptr_param_attrs(align: u64, access: RefAccess, alias: PtrAlias, size: u6
     if !access.is_writable() { out.push(" readonly") }
     if site is AbiSite.Signature && escape is PtrEscape.Cannot { out.push(" nocapture") }
     out.push(" align "); out.push_u64(align)
-    if site is AbiSite.Signature && size > 0 { out.push(" dereferenceable("); out.push_u64(size); out.push(")") }
+    if site is .Signature && size > 0 && (access.is_writable() || size < READONLY_DEREF_LIMIT) {
+        out.push(" dereferenceable("); out.push_u64(size); out.push(")")
+    }
     out
 }
 
 /// One pointer to a place of the parameter's own type: `noalias` when the borrow is exclusive or
 /// the call site proved its argument disjoint, `readonly` unless the callee may write it, a
 /// signature's `nocapture` only where the body was proved to let no pointer out, and a signature's
-/// `dereferenceable` for a pointee with bytes to promise.
+/// `dereferenceable` for nonzero writable pointees or read-only pointees below
+/// `READONLY_DEREF_LIMIT` bytes.
 pub fn ref_ptr_attrs(align: u64, access: RefAccess, alias: PtrAlias, size: u64, escape: PtrEscape, site: AbiSite) -> str {
     ptr_param_attrs(align, access, alias, size, escape, site, PtrNullability.NonNull)
 }
