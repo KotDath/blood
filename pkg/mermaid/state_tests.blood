@@ -146,5 +146,11 @@ test "state handles multibyte UTF-8 statement prefixes without slicing mid-codep
     assert (try parse_state("stateDiagram-v2\n  state \"x\" 日本 A\n", Limits {})) is .Err(.Syntax)
     assert (try parse_state("stateDiagram-v2\n  note 日本語 of A : hi\n", Limits {})) is .Err(.Syntax)
     assert (try parse_state("stateDiagram-v2\n  note left 日本 A : hi\n", Limits {})) is .Err(.Syntax)
-    assert (try parse_state("stateDiagram-v2\n  accTitlé: x\n", Limits {})) is .Ok(_)
+
+    // Non-matching multibyte prefix with ':' parses as a state description, not accTitle metadata.
+    let described = parse_state("stateDiagram-v2\n  accTitlé: x\n", Limits {})?
+    assert described.graph.nodes.len() == 1
+    let first = described.graph.nodes[NodeId { raw: 0 }]
+    assert first.key == "accTitlé"
+    assert first.label == "x"
 }
