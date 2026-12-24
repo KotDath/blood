@@ -1,0 +1,256 @@
+namespace blood.own
+
+priv const CALLBACK_HELPERS: str = """
+enum Opt<T> { None, Some { value: T } }
+fn any_str(names: [str], pred: str -> bool) -> bool { pred(names[0u64]) }
+fn call_cb(read: str -> u64) -> u64 { read("b") }
+fn once(f: () -> u64) -> u64 { f() }
+fn each(xs: [u64], f: (u64) -> ()) { for x in xs { f(x) } }
+fn asks(ask: (u64) -> u64) -> u64 { ask(1u64) }
+"""
+
+@derive(Copy)
+priv enum CallbackUse { Direct, Forwarded }
+
+/// Whether `ty` is a `Closure` or `Fn` node inside `types`.
+priv fn gate_is_callable_ty(types: Vec<compiler.BirTypeNode>, ty: u32) -> bool {
+    let ti = ty.to_u64()
+    ti < types.len()
+        && (types[ti] is compiler.BirTypeNode.Closure { .. }
+            || types[ti] is compiler.BirTypeNode.Fn { .. })
+}
+
+/// Whether `slot` is an incoming `Closure` or `Fn` parameter in `types`.
+priv fn gate_is_callable_param(
+    types: Vec<compiler.BirTypeNode>,
+    slot: compiler.BirSlot,
+) -> bool {
+    let is_param = slot.kind is compiler.BirSlotKind.ParamBorrow
+        || slot.kind is compiler.BirSlotKind.ParamValue
+        || slot.kind is compiler.BirSlotKind.ParamSink
+    is_param && gate_is_callable_ty(types, slot.ty)
+}
+
+/// Whether `args` forwards an incoming callable parameter (not a local `MakeStackFn`).
+priv fn gate_args_forward_param(
+    types: Vec<compiler.BirTypeNode>,
+    f: compiler.BirFunction,
+    param_regs: Vec<bool>,
+    args: Vec<compiler.BirCallArg>,
+) -> bool {
+    for a in args {
+        let hit = match a {
+            compiler.BirCallArg.ByValue { reg, .. } =>
+                reg.to_u64() < param_regs.len() && param_regs[reg.to_u64()]
+            compiler.BirCallArg.ByPlace { place, .. } =>
+                place.root.to_u64() < f.slots.len()
+                    && gate_is_callable_param(types, f.slots[place.root.to_u64()])
+        }
+        if hit { break true }
+    } else { false }
+}
+
+/// Exercise the full gate and check that lowering kept both the capture and the callback use.
+priv fn callback_gate_with(src: str, use_kind: CallbackUse) fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+    blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid,
+} {
+    let full = "${GATE_STD}${GATE_LINEAR}${GATE_S2_STD}${CALLBACK_HELPERS}\n${src}"
+    let pb = compile_probe_closed(full, ".probe")?
+    assert pb.verdict == "accepted"
+    let run = gate_run_body(move pb)?
+    let param_regs = Vec.filled(run.f.reg_types.len(), false)
+    let captured = false
+    let used = false
+    for blk in run.f.blocks {
+        for inst in blk.insts {
+            if inst.op is compiler.BirOp.LoadPlace { dst, place }
+                && place.root.to_u64() < run.f.slots.len()
+                && gate_is_callable_param(run.module.types, run.f.slots[place.root.to_u64()])
+                && dst.to_u64() < param_regs.len() {
+                param_regs[dst.to_u64()] = true
+            }
+            if inst.op is compiler.BirOp.MakeStackFn { captures, .. } {
+                for a in captures {
+                    if a is compiler.BirCallArg.ByPlace { .. } { captured = true }
+                }
+            }
+            match use_kind {
+                .Direct => if inst.op is compiler.BirOp.CallFn { callee, .. }
+                    && callee.to_u64() < param_regs.len() && param_regs[callee.to_u64()] {
+                    used = true
+                }
+                .Forwarded => if inst.op is compiler.BirOp.Call { args, .. }
+                    && gate_args_forward_param(run.module.types, run.f, param_regs, args) {
+                    used = true
+                }
+            }
+        }
+    }
+    assert captured
+    assert used
+}
+
+/// Exercise the full gate when `probe` invokes the callback parameter directly.
+priv fn callback_gate(src: str) fails {
+    std.Malformed, NotFound, blood.Rejected, blood.Unsupported,
+    blood.cfg.WriteGap, compiler.InvalidBir, blood.prove.OwnInvalid,
+} {
+    callback_gate_with(src, .Direct)?
+}
+
+test "callback after if is: the payload captured by any_str goes out of scope" {
+    for ty in ["str -> u64", "fn(str) -> u64"] {
+        callback_gate("""
+        fn probe(whole: Opt<str>, names: [str], read: ${ty}) -> u64 {
+            if whole is Opt.Some { value: name } {
+                let _ = any_str(names, { x => std.text.len(x) == std.text.len(name) })
+            }
+            read("a")
+        }
+        """)?
+    }
+}
+
+test "callback after if is: scalar payloads and branch locals" {
+    callback_gate("""
+    fn probe(whole: Opt<u64>, read: str -> u64) -> u64 {
+        if whole is Opt.Some { value: n } { let _ = apply_cl({ x => x + n }, 1u64) }
+        read("a")
+    }
+    """)?
+    callback_gate("""
+    fn probe(cond: bool, read: str -> u64) -> u64 {
+        if cond { let n: u64 = 7; let _ = apply_cl({ x => x + n }, 1u64) }
+        read("a")
+    }
+    """)?
+}
+
+test "callback after inner-block closure capture without is or Option" {
+    callback_gate("""
+    fn probe(c: bool, look: (u64) -> u64) -> u64 {
+        if c {
+            let n = 1u64
+            let _ = once({ => n })
+        }
+        look(1u64)
+    }
+    """)?
+    callback_gate("""
+    fn probe(xs: [u64], look: (u64) -> u64) -> u64 {
+        for x in xs {
+            let _ = once({ => x })
+        }
+        look(1u64)
+    }
+    """)?
+    callback_gate("""
+    fn probe(xs: [u64], look: (u64) -> u64) -> u64 {
+        for x in xs {
+            let y = x + 1u64
+            let _ = once({ => y })
+        }
+        look(1u64)
+    }
+    """)?
+    callback_gate("""
+    fn probe(limit: u64, look: (u64) -> u64) -> u64 {
+        let i = 0u64
+        while i < limit {
+            let cur = i
+            let _ = once({ => cur })
+            i += 1u64
+        }
+        look(1u64)
+    }
+    """)?
+}
+
+test "callback after closure writes an Option checked with is Some" {
+    callback_gate_with("""
+    fn probe(ask: (u64) -> u64) -> u64 {
+        let problem: Opt<str> = Opt.None
+        each([1u64, 2u64], { x => if x > 5u64 { problem = Opt.Some { value: "too large" } } })
+        if problem is Opt.Some { value: p } { return std.text.len(p) }
+        asks(ask)
+    }
+    """, .Forwarded)?
+    callback_gate("""
+    fn probe(ask: (u64) -> u64) -> u64 {
+        let problem: Opt<str> = Opt.None
+        each([1u64, 2u64], { x => if x > 5u64 { problem = Opt.Some { value: "too large" } } })
+        if problem is Opt.Some { value: p } { return std.text.len(p) }
+        ask(1u64)
+    }
+    """)?
+}
+
+test "callback after a captured string is dropped or moved" {
+    let capture = """
+    let owned = std.text.concat("a", "b")
+    let _ = apply_cl({ x => x + std.text.len(owned) }, 1u64)
+    """
+    for consume in ["", "let _ = take_str(move owned)"] {
+        callback_gate("""
+        fn probe(cond: bool, read: str -> u64) -> u64 {
+            if cond {
+                ${capture}
+                ${consume}
+            }
+            read("a")
+        }
+        """)?
+    }
+    callback_gate("""
+    fn probe(read: str -> u64) -> u64 {
+        ${capture}
+        let _ = take_str(move owned)
+        read("a")
+    }
+    """)?
+}
+
+test "callback after a captured linear handle is consumed" {
+    callback_gate("""
+    fn probe(cond: bool, ext: u64 -> u64) -> u64 {
+        if cond {
+            let fd = open(7u64)
+            let _ = apply_cl({ x => x + fd.n }, 1u64)
+            let _ = shut(move fd)
+        }
+        ext(3u64)
+    }
+    """)?
+}
+
+test "calling and forwarding the same callback across a branch" {
+    callback_gate("""
+    fn probe(cond: bool, read: str -> u64) -> u64 {
+        let first = read("before")
+        if cond { let n: u64 = 7; let _ = apply_cl({ x => x + n }, 1u64) }
+        first + call_cb(read) + read("a")
+    }
+    """)?
+}
+
+test "callback after a closure mutates a local counter" {
+    callback_gate("""
+    fn probe(cond: bool, read: str -> u64) -> u64 {
+        if cond {
+            let count: u64 = 0
+            let _ = apply_cl({ x => count += x; count }, 1u64)
+        }
+        read("a")
+    }
+    """)?
+}
+
+test "two callbacks remain isolated after the same capture" {
+    callback_gate("""
+    fn probe(cond: bool, read: str -> u64, other: str -> u64) -> u64 {
+        if cond { let n: u64 = 7; let _ = apply_cl({ x => x + n }, 1u64) }
+        read("a") + other("b")
+    }
+    """)?
+}
