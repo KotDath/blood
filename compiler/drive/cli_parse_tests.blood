@@ -3297,3 +3297,59 @@ test "cli_parse: perf_flag_takes_value matches GLOBAL_FLAGS and VERB_SPECS" {
         assert !blood.diag.perf_flag_takes_value(spec.verb, "--nonexistent")
     }
 }
+
+test "cli_parse: blood test --trace help documents TEST|TOKEN and switch requirement" {
+    let help = verb_help("test")
+    let all = cli_help_all()
+    assert help.contains("[--trace TEST|TOKEN]") && !help.contains("[--trace]")
+    assert all.contains("[--trace TEST|TOKEN]") && !all.contains("[--trace]")
+    assert help.contains("--trace is a switch (not --trace=VAL)")
+    assert help.contains("one positional TEST, bt1_ TOKEN, or --replay TOKEN")
+    assert !blood.diag.perf_flag_takes_value("test", "--trace")
+
+    match (try pa(["test", "--trace"])) {
+        .Err(err) => {
+            assert err is .MissingOperand { verb: "test", what: "TEST" }
+            assert cli_error_message(err) == "test requires TEST"
+            let rendered = render_cli_error(err)
+            assert rendered.contains("test requires TEST")
+            assert rendered.contains("[--trace TEST|TOKEN]")
+            assert !rendered.contains("[--trace]")
+        }
+        .Ok(_) => assert false
+    }
+
+    assert try {
+        let _ = pa(["test", "--trace=app.t"])?
+        false
+    } catch {
+        e => e is .UnknownFlag { flag: "--trace=app.t" }
+    }
+
+    let test_argvs: Vec<Vec<str>> = [["test", "--trace", "app.t"], ["test", "app.t", "--trace"]]
+    for argv in test_argvs {
+        match pa(argv)?.cmd {
+            .Test { req } => {
+                assert req.trace && req.engine is .Vm && req.cases is .Default
+                assert req.targets == ["app.t"]
+            }
+            _ => assert false
+        }
+    }
+
+    let token = std.tape.replay_token("app.t", 1, [])
+    match pa(["test", "--trace", "--replay", token.clone()])?.cmd {
+        .Test { req } => {
+            assert req.trace && req.engine is .Vm && req.cases is .Replay
+            assert req.targets.len() == 0
+        }
+        _ => assert false
+    }
+    match pa(["test", "--trace", token])?.cmd {
+        .Test { req } => {
+            assert req.trace && req.engine is .Vm && req.cases is .Replay
+            assert req.targets.len() == 0
+        }
+        _ => assert false
+    }
+}
