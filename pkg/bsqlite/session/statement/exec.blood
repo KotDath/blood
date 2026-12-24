@@ -585,6 +585,7 @@ priv fn rebind(mut s: Session, mut st: Statement, form: ReadForm) needs { std.sy
 /// The read rules have run. Only an overflow or an unclassified key needs
 /// the full bound cursor; retain it for subsequent resets under this stamp.
 priv fn promote_read(mut s: Session, mut st: Statement) -> StepResult needs { std.sys.Fs } fails { Error } {
+    // Also calls rebind without a schema change; causes one harmless shim metadata refresh.
     rebind(mut s, mut st, .Framed)?
     let _ = start_stmt_plan(mut s, mut st)?
     resume_stmt_plan(mut s, mut st)?
@@ -734,6 +735,7 @@ priv fn step_checked(mut s: Session, mut st: Statement, kind: ActiveKind, maps: 
             st.plan.stamp != schema_stamp(s)
         }
         if stale || (!s.pager.fast_paths && has_fast_plan(st.plan)) {
+            // Form switch also rebinds without a schema change (one harmless shim refresh).
             let form = if s.pager.fast_paths { ReadForm.Compact } else { ReadForm.Framed }
             rebind(mut s, mut st, form)?
             skip_fast_dml = false

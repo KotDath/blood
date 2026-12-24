@@ -528,6 +528,7 @@ static int g_mock_fmt_calls = 0;
 static int g_mock_fmt_mode = 0; /* 0=ok empty, 1=grow+fail, 2=trap */
 static int g_mock_parse_trap = 0;
 static int g_mock_reset_calls = 0;
+static int32_t g_mock_reset_rc = BSQLITE_OK;
 static int g_mock_bind_i64_calls = 0;
 static int g_mock_bind_null_calls = 0;
 static int g_mock_bind_dbl_calls = 0;
@@ -904,7 +905,7 @@ static int g_mock_bas_mode = 0;
  * 1=ABI_BUSY (applied=0), 2=applied=count+1, 3=missing RESET_DONE on ok/done,
  * 4=unexpected RESET_DONE, 5=BSQLITE_OK on STEP, 6=partial apply (1) + ABI_LIMIT,
  * 7=done with applied=0 (when count>0), 8=done without CLEAN_DONE,
- * 9=row with stale 0x40000000 bit set (must be ignored by shim),
+ * 9=row with unknown 0x80000000 bit set (must be ignored by shim),
  * 10=failing BSQLITE_LIMIT with applied=1 and missing RESET_DONE,
  * 11=BSQLITE_BUSY with partial applied=1,
  * 12=BSQLITE_BUSY with full applied=count */
@@ -981,21 +982,22 @@ int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
     int want_reset = (flags & 1u) != 0u;
     int want_step = (flags & 2u) != 0u;
     uint32_t rflag = want_reset ? 0x10000000u : 0u;
+    uint32_t rb = (want_step && g_mock_bas_rebound) ? 0x40000000u : 0u;
     if (g_mock_bas_mode == 1) return BSQLITE_BUSY;
     if (g_mock_bas_mode == 2) {
-        *out_applied = rflag | (count + 1u);
+        *out_applied = rflag | rb | (count + 1u);
         return want_step ? BSQLITE_DONE : BSQLITE_OK;
     }
     if (g_mock_bas_mode == 3) {
-        *out_applied = count;
+        *out_applied = rb | count;
         return want_step ? BSQLITE_DONE : BSQLITE_OK;
     }
     if (g_mock_bas_mode == 4) {
-        *out_applied = 0x10000000u | count;
+        *out_applied = 0x10000000u | rb | count;
         return want_step ? BSQLITE_DONE : BSQLITE_OK;
     }
     if (g_mock_bas_mode == 5) {
-        *out_applied = rflag | count;
+        *out_applied = rflag | rb | count;
         return BSQLITE_OK;
     }
     if (g_mock_bas_mode == 6) {
@@ -1003,7 +1005,7 @@ int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
         return BSQLITE_LIMIT;
     }
     if (g_mock_bas_mode == 7) {
-        *out_applied = rflag;
+        *out_applied = rflag | rb;
         return BSQLITE_DONE;
     }
     if (g_mock_bas_mode == 10) {
@@ -1028,13 +1030,16 @@ int32_t bsqlite_bind_and_step(uint64_t stmt, uint32_t flags,
         *out_applied = rflag | count;
         return BSQLITE_OK;
     }
-    uint32_t rb = g_mock_bas_rebound ? 0x40000000u : 0u;
+    if (count == 0u && !want_reset) {
+        g_mock_reset_at_step = g_mock_reset_calls;
+        g_mock_bas_at_step = g_mock_bas_calls - 1;
+    }
     if (g_mock_bas_mode == 8) {
         *out_applied = rflag | rb | count;
         return BSQLITE_DONE;
     }
     if (g_mock_bas_mode == 9) {
-        *out_applied = rflag | 0x40000000u | count;
+        *out_applied = rflag | 0x80000000u | count;
         return BSQLITE_ROW;
     }
     if (g_mock_split_semi) {
@@ -1156,6 +1161,7 @@ int32_t bsqlite_reset(uint64_t st) {
     (void)st;
     g_mock_reset_calls++;
     if (g_trap == TRAP_RESET) return BSQLITE_TRAP;
+    if (g_mock_reset_rc != BSQLITE_OK) return g_mock_reset_rc;
     return BSQLITE_OK;
 }
 
@@ -1312,9 +1318,17 @@ int main(void) {
     CHECK(st == NULL);
     check_trapped_latched(db, NULL);
 
-    /* step trap */
+    /* armed first step trap (routes through bsqlite_bind_and_step) */
     CHECK_EQ_INT(sqlite3_open(":memory:", &db), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_prepare_v2(db, "SELECT 1", -1, &st, NULL), SQLITE_OK);
+    g_trap = TRAP_BIND_AND_STEP;
+    CHECK_EQ_INT(sqlite3_step(st), SQLITE_INTERNAL);
+    check_trapped_latched(db, st);
+
+    /* resumed step trap (routes through bsqlite_step once BS_META_CLEAN) */
+    CHECK_EQ_INT(sqlite3_open(":memory:", &db), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_prepare_v2(db, "SELECT 1", -1, &st, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(st), SQLITE_ROW);
     g_trap = TRAP_STEP;
     CHECK_EQ_INT(sqlite3_step(st), SQLITE_INTERNAL);
     check_trapped_latched(db, st);
@@ -1412,6 +1426,7 @@ int main(void) {
     /* Post-trap sqlite3_finalize returning BSQLITE_BUSY must NOT clobber SQLITE_INTERNAL */
     CHECK_EQ_INT(sqlite3_open(":memory:", &db), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_prepare_v2(db, "SELECT 1", -1, &st, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(st), SQLITE_ROW);
     g_trap = TRAP_STEP;
     CHECK_EQ_INT(sqlite3_step(st), SQLITE_INTERNAL);
     g_trap = TRAP_NONE;
@@ -1578,6 +1593,7 @@ int main(void) {
         g_exec_calls = 0;
         g_prepare_calls = 0;
         g_step_calls = 0;
+        g_mock_bas_calls = 0;
         g_mock_split_semi = 1;
         g_mock_busy_on_prep_n = 2;
         em = NULL;
@@ -1585,7 +1601,8 @@ int main(void) {
         CHECK(em == NULL);
         CHECK_EQ_INT(g_exec_calls, 0);
         CHECK_EQ_INT(g_prepare_calls, 2);
-        CHECK_EQ_INT(g_step_calls, 3); /* stmt1 once, stmt2 busy + done */
+        CHECK_EQ_INT(g_step_calls, 0);
+        CHECK_EQ_INT(g_mock_bas_calls, 3); /* stmt1 once, stmt2 busy + done */
         CHECK_EQ_INT(calls, 1);
         g_mock_split_semi = 0;
         g_mock_busy_on_prep_n = 0;
@@ -2260,9 +2277,9 @@ int main(void) {
         CHECK_EQ_INT(g_mock_bas_calls, 3);
         g_mock_bas_mode = 0;
         CHECK_EQ_INT(sqlite3_step(tst), SQLITE_DONE);
-        CHECK_EQ_INT(g_mock_bas_calls, 4);
-        CHECK_EQ_INT((int)g_mock_bas_last_flags, 1);
-        CHECK_EQ_INT((int)g_mock_bas_last_count, 1);
+        CHECK_EQ_INT(g_mock_bas_calls, 5); /* flush reset+bind, then armed step */
+        CHECK_EQ_INT((int)g_mock_bas_last_flags, 2);
+        CHECK_EQ_INT((int)g_mock_bas_last_count, 0);
         CHECK_EQ_INT(sqlite3_finalize(tst), SQLITE_OK);
         CHECK_EQ_INT(sqlite3_close(tdb), SQLITE_OK);
         /* Trap inside bsqlite_bind_and_step on fresh NOMUTEX handle latches db->trapped. */
@@ -2439,7 +2456,7 @@ int main(void) {
         g_mock_split_semi = 0;
     }
 
-    /* R2: ROW never defers reset (even if stale 0x40000000 bit is set). */
+    /* R2: ROW never defers reset (even if unknown 0x80000000 bit is set). */
     {
         sqlite3 *tdb = NULL;
         sqlite3_stmt *tst = NULL;
@@ -2629,8 +2646,9 @@ int main(void) {
         CHECK_EQ_INT(bctx.stmt_buffered, 1);
         CHECK_EQ_INT(g_mock_reset_at_step, bctx.reset_after_cb + 2);
         CHECK_EQ_INT(g_mock_bas_at_step, bctx.bas_after_cb + 1);
-        CHECK_EQ_INT((int)g_mock_bas_last_flags, 0);
-        CHECK_EQ_INT((int)g_mock_bas_last_count, 1);
+        CHECK_EQ_INT(g_mock_bas_calls, bctx.bas_after_cb + 2);
+        CHECK_EQ_INT((int)g_mock_bas_last_flags, 2);
+        CHECK_EQ_INT((int)g_mock_bas_last_count, 0);
         CHECK_EQ_INT(sqlite3_reset(tst), SQLITE_OK);
 
         /* Same for bs_prepare_impl retry flushing deferred stmt2 before retry prepare. */
@@ -2790,7 +2808,7 @@ int main(void) {
         CHECK_EQ_INT((int)g_mock_bas_last_count, 0);
         CHECK_EQ_INT(sqlite3_reset(tst), SQLITE_OK);
         CHECK_EQ_INT(g_mock_reset_calls, 0);
-        /* Unknown high bit (0x40000000) on BS_ROW_ONE ROW is ignored; transitions to BS_ROW_ARMED. */
+        /* Unknown high bit (0x80000000) on BS_ROW_ONE ROW is ignored; enters BS_ROW_ARMED. */
         CHECK_EQ_INT(sqlite3_bind_int64(tst, 1, 7), SQLITE_OK);
         g_mock_split_semi = 0;
         CHECK_EQ_INT(sqlite3_step(tst), SQLITE_ROW);
@@ -3055,9 +3073,11 @@ int main(void) {
 
         /* OOM growing inline_cols -> heap_cols (2 -> 10) resets cursor, keeps ncol=2, retries. */
         int rst0 = g_mock_reset_calls;
+        g_mock_bas_rebound = 1;
         g_mock_ncol = 10u;
         g_mock_calloc_fail_next = 1;
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_NOMEM);
+        g_mock_bas_rebound = 0;
         CHECK_EQ_INT(g_mock_calloc_fail_next, 0);
         CHECK_EQ_INT(g_mock_reset_calls, rst0 + 1);
         CHECK_EQ_INT(sqlite3_stmt_busy(mst), 0);
@@ -3071,12 +3091,14 @@ int main(void) {
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
 
         /* Overflowing ncol > INT_MAX returns SQLITE_NOMEM without mutating stmt. */
+        g_mock_bas_rebound = 1;
         g_mock_ncol = (uint32_t)INT_MAX + 1u;
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_NOMEM);
+        g_mock_bas_rebound = 0;
         CHECK_EQ_INT(sqlite3_column_count(mst), 10);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
 
-        /* Shrink back to 1 and test long column name (>128 B) stability and change. */
+        /* Shrink back to 1 and test long column name (>128 B) stability and rebound change. */
         char long_a[200];
         char long_b[200];
         memset(long_a, 'a', sizeof(long_a) - 1);
@@ -3085,16 +3107,20 @@ int main(void) {
         long_b[190] = 'b';
         g_mock_ncol = 1u;
         g_mock_col_name = long_a;
-        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW); /* retries latched BS_META_DIRTY */
         CHECK_EQ_INT(sqlite3_column_count(mst), 1);
         const char *p_a1 = sqlite3_column_name(mst, 0);
         CHECK(p_a1 != NULL && strcmp(p_a1, long_a) == 0);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+        int info0 = g_mock_stmt_info_calls;
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+        CHECK_EQ_INT(g_mock_stmt_info_calls, info0);
         CHECK(sqlite3_column_name(mst, 0) == p_a1);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+        g_mock_bas_rebound = 1;
         g_mock_col_name = long_b;
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+        g_mock_bas_rebound = 0;
         const char *p_b = sqlite3_column_name(mst, 0);
         CHECK(p_b != NULL && strcmp(p_b, long_b) == 0);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
@@ -3103,14 +3129,16 @@ int main(void) {
         g_mock_ncol = 1u;
         g_mock_col_name = "x";
         g_mock_bas_rebound = 0;
-        int info0 = g_mock_stmt_info_calls;
+        info0 = g_mock_stmt_info_calls;
+        int basb0 = g_mock_basb_calls;
         CHECK_EQ_INT(sqlite3_bind_int64(mst, 1, 1), SQLITE_OK);
-        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW); /* warm has_seen_row */
+        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+        CHECK_EQ_INT(g_mock_basb_calls, basb0 + 1);
         CHECK_EQ_INT(g_mock_stmt_info_calls, info0);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
 
         /* Batch path with width change + out_rows=0 (DRAIN_NEED_BYTES) must not UAF freed batch. */
-        int basb0 = g_mock_basb_calls;
+        basb0 = g_mock_basb_calls;
         g_mock_basb_mode = 9; /* DRAIN_NEED_BYTES (out_rows=0) when bytes_len < 4 */
         g_mock_bas_rebound = 1;
         g_mock_ncol = 3u;     /* width changes from 1 -> 3 during step */
@@ -3157,24 +3185,31 @@ int main(void) {
         CHECK_EQ_INT(sqlite3_column_count(mst), 10);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
 
-        /* Atomic check-before-free: decltype error keeps cached col_names pointer intact. */
+        /* stmt_info error keeps cached col_names intact; retry drops meta lazily on rebound. */
+        g_mock_bas_rebound = 1;
         g_mock_ncol = 1u;
         g_mock_col_name = "keep";
         g_mock_col_decl = "INT";
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+        g_mock_bas_rebound = 0;
         const char *kp = sqlite3_column_name(mst, 0);
         CHECK(kp != NULL && strcmp(kp, "keep") == 0);
         CHECK(strcmp(sqlite3_column_decltype(mst, 0), "INT") == 0);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+        g_mock_bas_rebound = 1;
         g_mock_col_name = "changed";
-        g_mock_col_decl_rc = BSQLITE_LIMIT;
+        g_mock_stmt_info_rc = BSQLITE_LIMIT;
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_TOOBIG);
+        g_mock_bas_rebound = 0;
+        g_mock_stmt_info_rc = BSQLITE_OK;
         CHECK_EQ_INT(sqlite3_stmt_busy(mst), 0);
         CHECK(sqlite3_column_name(mst, 0) == kp);
-        g_mock_col_decl_rc = BSQLITE_OK;
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
-        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+        g_mock_col_decl_rc = BSQLITE_LIMIT;
+        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW); /* retries BS_META_DIRTY */
+        CHECK(sqlite3_column_decltype(mst, 0) == NULL); /* lazy decltype error */
         CHECK(strcmp(sqlite3_column_name(mst, 0), "changed") == 0);
+        g_mock_col_decl_rc = BSQLITE_OK;
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
 
         /* Pending-fast refresh-failure on write stmt still bumps db->write_epoch. */
@@ -3241,21 +3276,129 @@ int main(void) {
         CHECK_EQ_INT(sqlite3_finalize(mst), SQLITE_OK);
         CHECK_EQ_INT(sqlite3_close(mdb), SQLITE_OK);
 
-        /* TRAP_STMT_INFO during step (FULLMUTEX & NOMUTEX) latches db->trapped. */
+        /* TRAP_STMT_INFO during rebound step (FULLMUTEX & NOMUTEX) latches db->trapped. */
         int mmodes[2] = { SQLITE_OPEN_FULLMUTEX, SQLITE_OPEN_NOMUTEX };
         for (int i = 0; i < 2; i++) {
             g_mock_ncol = 1u;
+            g_mock_bas_rebound = 0;
             g_trap = TRAP_NONE;
             CHECK_EQ_INT(sqlite3_open_v2(":memory:", &mdb,
                 SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | mmodes[i], NULL), SQLITE_OK);
             CHECK_EQ_INT(sqlite3_prepare_v2(mdb, "SELECT 1", -1, &mst, NULL), SQLITE_OK);
+            /* Unchanged armed step skips stmt_info polling in both mutex modes. */
+            int si0 = g_mock_stmt_info_calls;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+            CHECK_EQ_INT(g_mock_stmt_info_calls, si0);
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            g_mock_bas_rebound = 1;
             g_trap = TRAP_STMT_INFO;
             CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+            g_mock_bas_rebound = 0;
             g_trap = TRAP_NONE;
             check_trapped_latched(mdb, mst);
         }
 
-        /* TRAP_COL_NAME during same-width refresh on step latches db->trapped. */
+        /* Protocol-violation paths with BS_BAS_OUT_REBOUND latch BS_META_DIRTY. */
+        for (int i = 0; i < 2; i++) {
+            g_mock_ncol = 2u;
+            g_mock_nparam = 1u;
+            g_mock_bas_mode = 0;
+            g_mock_basb_mode = 0;
+            g_mock_bas_rebound = 0;
+            CHECK_EQ_INT(sqlite3_open_v2(":memory:", &mdb,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | mmodes[i], NULL), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_prepare_v2(mdb, "SELECT ?1", -1, &mst, NULL), SQLITE_OK);
+            /* Armed bs_step_armed_bas_locked malformed descriptor with REBOUND latches DIRTY. */
+            g_mock_bas_mode = 2;
+            g_mock_bas_rebound = 1;
+            g_mock_ncol = 4u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+            g_mock_bas_mode = 0;
+            g_mock_bas_rebound = 0;
+            CHECK_EQ_INT(sqlite3_column_count(mst), 2);
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 4);
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            /* Armed bs_step_armed_bas_locked BSQLITE_OK with REBOUND rejects and latches DIRTY. */
+            g_mock_bas_mode = 5;
+            g_mock_bas_rebound = 1;
+            g_mock_ncol = 3u;
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+            g_mock_bas_mode = 0;
+            g_mock_bas_rebound = 0;
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+            CHECK_EQ_INT(sqlite3_column_count(mst), 3);
+            CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            if (mmodes[i] == SQLITE_OPEN_NOMUTEX) {
+                /* bs_bas_reconcile / bs_bas_fail_clear rejection with REBOUND latches DIRTY. */
+                g_mock_bas_mode = 2;
+                g_mock_bas_rebound = 1;
+                g_mock_ncol = 5u;
+                CHECK_EQ_INT(sqlite3_bind_int64(mst, 1, 1), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+                g_mock_bas_mode = 0;
+                g_mock_bas_rebound = 0;
+                CHECK_EQ_INT(sqlite3_column_count(mst), 3);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+                CHECK_EQ_INT(sqlite3_column_count(mst), 5);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+                /* Pending-fast DONE with out_rows>0 and REBOUND latches DIRTY. */
+                g_mock_basb_mode = 5;
+                g_mock_bas_rebound = 1;
+                g_mock_ncol = 6u;
+                CHECK_EQ_INT(sqlite3_bind_int64(mst, 1, 2), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+                g_mock_basb_mode = 0;
+                g_mock_bas_rebound = 0;
+                CHECK_EQ_INT(sqlite3_column_count(mst), 5);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+                CHECK_EQ_INT(sqlite3_column_count(mst), 6);
+                /* BS_ROW_ONE malformed descriptor with REBOUND latches DIRTY. */
+                g_mock_bas_mode = 2;
+                g_mock_bas_rebound = 1;
+                g_mock_ncol = 7u;
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+                g_mock_bas_mode = 0;
+                g_mock_bas_rebound = 0;
+                CHECK_EQ_INT(sqlite3_column_count(mst), 6);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+                CHECK_EQ_INT(sqlite3_column_count(mst), 7);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+                /* Pending-fast BSQLITE_OK with REBOUND rejects and latches DIRTY. */
+                g_mock_bas_mode = 5;
+                g_mock_bas_rebound = 1;
+                g_mock_ncol = 8u;
+                CHECK_EQ_INT(sqlite3_bind_int64(mst, 1, 3), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+                g_mock_bas_mode = 0;
+                g_mock_bas_rebound = 0;
+                CHECK_EQ_INT(sqlite3_column_count(mst), 7);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+                CHECK_EQ_INT(sqlite3_column_count(mst), 8);
+                /* BS_ROW_ONE BSQLITE_OK with REBOUND rejects and latches DIRTY. */
+                g_mock_bas_mode = 5;
+                g_mock_bas_rebound = 1;
+                g_mock_ncol = 9u;
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+                g_mock_bas_mode = 0;
+                g_mock_bas_rebound = 0;
+                CHECK_EQ_INT(sqlite3_column_count(mst), 8);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+                CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+                CHECK_EQ_INT(sqlite3_column_count(mst), 9);
+                CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+            }
+            CHECK_EQ_INT(sqlite3_finalize(mst), SQLITE_OK);
+            CHECK_EQ_INT(sqlite3_close(mdb), SQLITE_OK);
+        }
+
+        /* TRAP_COL_NAME after same-width rebound (dropped lazily on step) latches db->trapped. */
         g_mock_ncol = 1u;
         g_trap = TRAP_NONE;
         CHECK_EQ_INT(sqlite3_open_v2(":memory:", &mdb,
@@ -3264,8 +3407,11 @@ int main(void) {
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
         CHECK(strcmp(sqlite3_column_name(mst, 0), "x") == 0);
         CHECK_EQ_INT(sqlite3_reset(mst), SQLITE_OK);
+        g_mock_bas_rebound = 1;
+        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_ROW);
+        g_mock_bas_rebound = 0;
         g_trap = TRAP_COL_NAME;
-        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+        CHECK(sqlite3_column_name(mst, 0) == NULL);
         g_trap = TRAP_NONE;
         check_trapped_latched(mdb, mst);
 
@@ -3275,12 +3421,46 @@ int main(void) {
         CHECK_EQ_INT(sqlite3_open_v2(":memory:", &mdb,
             SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL), SQLITE_OK);
         CHECK_EQ_INT(sqlite3_prepare_v2(mdb, "SELECT 1", -1, &mst, NULL), SQLITE_OK);
+        g_mock_bas_rebound = 1;
         g_mock_ncol = 10u;
         g_mock_calloc_fail_next = 1;
         g_trap = TRAP_RESET;
         CHECK_EQ_INT(sqlite3_step(mst), SQLITE_INTERNAL);
+        g_mock_bas_rebound = 0;
         g_trap = TRAP_NONE;
         check_trapped_latched(mdb, mst);
+
+        /* bs_step_meta_fail with BSQLITE_IO on reset marks db poisoned without clobbering mrc. */
+        g_mock_ncol = 2u;
+        g_mock_ro = 1u;
+        g_mock_drain_mode = 1;
+        g_mock_drain_status = 1;
+        g_mock_poisoned = 0;
+        CHECK_EQ_INT(sqlite3_open_v2(":memory:", &mdb,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, NULL), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_prepare_v2(mdb, "SELECT 1", -1, &mst, NULL), SQLITE_OK);
+        g_mock_bas_rebound = 1;
+        g_mock_ncol = 10u;
+        g_mock_calloc_fail_next = 1;
+        g_mock_reset_rc = BSQLITE_IO;
+        CHECK_EQ_INT(sqlite3_step(mst), SQLITE_NOMEM);
+        g_mock_reset_rc = BSQLITE_OK;
+        g_mock_bas_rebound = 0;
+        CHECK_EQ_INT(sqlite3_errcode(mdb), SQLITE_NOMEM);
+        CHECK(strcmp(sqlite3_errmsg(mdb), "out of memory") == 0);
+        CHECK_EQ_INT(sqlite3_exec(mdb, "", NULL, NULL, NULL), SQLITE_OK);
+        g_mock_ncol = 1u;
+        sqlite3_stmt *pst = NULL;
+        CHECK_EQ_INT(sqlite3_prepare_v2(mdb, "SELECT 1", -1, &pst, NULL), SQLITE_OK);
+        g_mock_drain_calls = 0;
+        for (int k = 0; k < 5; k++) {
+            CHECK_EQ_INT(sqlite3_step(pst), SQLITE_ROW);
+        }
+        CHECK_EQ_INT(g_mock_drain_calls, 0); /* confirmed poison suppresses batch arming */
+        g_mock_drain_mode = 0;
+        CHECK_EQ_INT(sqlite3_finalize(pst), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_finalize(mst), SQLITE_OK);
+        CHECK_EQ_INT(sqlite3_close(mdb), SQLITE_OK);
 
         g_mock_ro = 1u;
         g_mock_ncol = 1u;
@@ -3289,6 +3469,7 @@ int main(void) {
         g_mock_col_decl_rc = BSQLITE_OK;
         g_mock_bas_rebound = 0;
         g_mock_basb_mode = 0;
+        g_mock_reset_rc = BSQLITE_OK;
     }
 
     printf("PASS trap mock (%d checks)\n", g_checks);
@@ -8825,6 +9006,33 @@ static void run_schema_rebind_case(int mutex_flag) {
     CHECK_EQ_INT(sqlite3_column_count(upd), 3);
     check_col_str(sqlite3_column_name(upd, 2), "c");
     check_col_str((const char *)sqlite3_column_text(upd, 2), "z");
+    CHECK_EQ_INT(sqlite3_step(upd), SQLITE_DONE);
+    CHECK_EQ_INT(sqlite3_reset(upd), SQLITE_OK);
+
+    CHECK_EQ_INT(sqlite3_exec(db,
+        "DROP TABLE rt; CREATE TABLE rt(a INT, b TEXT, d INT DEFAULT 9, e TEXT DEFAULT 'q');",
+        NULL, NULL, NULL), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_bind_int(ins, 1, 3), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_bind_text(ins, 2, "three", -1, SQLITE_STATIC), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(ins), SQLITE_ROW);
+    CHECK_EQ_INT(sqlite3_stmt_readonly(ins), 0);
+    CHECK_EQ_INT(sqlite3_column_count(ins), 4);
+    check_col_str(sqlite3_column_name(ins, 2), "d");
+    check_col_str(sqlite3_column_name(ins, 3), "e");
+    CHECK_EQ_INT(sqlite3_column_int(ins, 2), 9);
+    check_col_str((const char *)sqlite3_column_text(ins, 3), "q");
+    CHECK_EQ_INT(sqlite3_step(ins), SQLITE_DONE);
+    CHECK_EQ_INT(sqlite3_reset(ins), SQLITE_OK);
+
+    CHECK_EQ_INT(sqlite3_bind_text(upd, 1, "tres", -1, SQLITE_STATIC), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_bind_int(upd, 2, 3), SQLITE_OK);
+    CHECK_EQ_INT(sqlite3_step(upd), SQLITE_ROW);
+    CHECK_EQ_INT(sqlite3_stmt_readonly(upd), 0);
+    CHECK_EQ_INT(sqlite3_column_count(upd), 4);
+    check_col_str(sqlite3_column_name(upd, 2), "d");
+    check_col_str(sqlite3_column_name(upd, 3), "e");
+    CHECK_EQ_INT(sqlite3_column_int(upd, 2), 9);
+    check_col_str((const char *)sqlite3_column_text(upd, 3), "q");
     CHECK_EQ_INT(sqlite3_step(upd), SQLITE_DONE);
     CHECK_EQ_INT(sqlite3_finalize(upd), SQLITE_OK);
     CHECK_EQ_INT(sqlite3_finalize(ins), SQLITE_OK);
