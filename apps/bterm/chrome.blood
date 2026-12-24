@@ -36,7 +36,6 @@ priv const CH_TAB_H_PT: f32 = 26.0
 priv const CH_ICON_BTN_PT: f32 = 24.0
 priv const CH_BAR_PAD_PT: f32 = 10.0
 priv const CH_BAR_ACTIONS_W_PT: f32 = 2.0 * CH_ICON_BTN_PT + 2.0
-priv const CH_ACCENT: ui.terminal.Srgb = ui.terminal.Srgb { r: 232u8, g: 58u8, b: 68u8 }
 priv const CH_TAB_LABEL_CHARS: u64 = 64u64
 
 priv const CH_SETTINGS_TABS: [BtSettingsTab; 5] = [
@@ -166,13 +165,10 @@ priv struct ChPalette {
 
 /// Returns the index of `id` in `panes`, or `.None` when absent.
 priv fn bt_find_pane_idx(panes: [BtPaneEntry], id: PaneId) -> Option<u64> {
-    let i: u64 = 0u64
-    let n: u64 = panes.len()
-    while i < n {
+    for i in 0..panes.len() {
         if panes[i].id == id {
             return .Some(i)
         }
-        i += 1u64
     }
     .None
 }
@@ -272,59 +268,36 @@ priv fn ch_truncate_utf8(s: str, max_chars: u64) -> str {
 }
 
 priv fn ch_fmt_pct(v: f32) -> str {
-    let c: f32 = ch_clamp_f32(v, 0.0, 1.0)
-    let pct: u64 = (c * 100.0 + 0.5).to_u64()
-    let out: str = std.text.with_capacity(6u64)
-    std.text.push_u64(mut out, pct)
-    out.push("%")
-    out
+    let percent = (ch_clamp_f32(v, 0.0, 1.0) * 100.0 + 0.5).to_u64()
+    "${percent}%"
 }
 
 priv fn ch_fmt_pt(v: f32) -> str {
-    let c: f32 = ch_clamp_f32(v, 0.0, 999.0)
-    let tenths: u64 = (c * 10.0 + 0.5).to_u64()
-    let whole: u64 = tenths / 10u64
-    let frac: u64 = tenths % 10u64
-    let out: str = std.text.with_capacity(10u64)
-    std.text.push_u64(mut out, whole)
-    if frac != 0u64 {
-        out.push(".")
-        std.text.push_u64(mut out, frac)
-    }
-    out.push(" pt")
-    out
+    let tenths = (ch_clamp_f32(v, 0.0, 999.0) * 10.0 + 0.5).to_u64()
+    let whole = tenths / 10
+    let fraction = tenths % 10
+    if fraction != 0 { "${whole}.${fraction} pt" } else { "${whole} pt" }
 }
 
 priv fn ch_fmt_ratio(v: f32) -> str {
-    let c: f32 = ch_clamp_f32(v, 0.0, 99.0)
-    let hundredths: u64 = (c * 100.0 + 0.5).to_u64()
-    let whole: u64 = hundredths / 100u64
-    let frac: u64 = hundredths % 100u64
-    let out: str = std.text.with_capacity(10u64)
-    std.text.push_u64(mut out, whole)
-    out.push(".")
-    if frac < 10u64 {
-        out.push("0")
-    }
-    std.text.push_u64(mut out, frac)
-    out
+    let hundredths = (ch_clamp_f32(v, 0.0, 99.0) * 100.0 + 0.5).to_u64()
+    let whole = hundredths / 100
+    let fraction = hundredths % 100
+    if fraction < 10 { "${whole}.0${fraction}" } else { "${whole}.${fraction}" }
 }
 
 priv fn ch_fmt_u64(n: u64) -> str {
-    let raw: str = std.text.with_capacity(24u64)
-    std.text.push_u64(mut raw, n)
-    let len: u64 = raw.len()
-    if len <= 3u64 {
+    let raw = "${n}"
+    let len = raw.len()
+    if len <= 3 {
         return raw
     }
-    let out: str = std.text.with_capacity(len + (len - 1u64) / 3u64)
-    let i: u64 = 0u64
-    while i < len {
-        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+    let out = std.text.with_capacity(len + (len - 1) / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
             out.push(",")
         }
-        out.push(raw[i..i + 1u64])
-        i += 1u64
+        out.push(raw[i..i + 1])
     }
     out
 }
@@ -371,7 +344,7 @@ priv fn ch_fg(pal: ChPalette, a: f32) -> ui.Color {
 }
 
 priv fn ch_accent(a: f32) -> ui.Color {
-    ui.terminal.srgb_to_ui(CH_ACCENT, a)
+    ui.Color.from_rgb(0xE83A44, a)
 }
 
 priv fn ch_white(a: f32) -> ui.Color {
@@ -647,7 +620,6 @@ priv fn bt_draw_tab_bar(m: BtWinModel, pal: ChPalette, bar_h: f32, mut v: ui.Vie
                 let title_st: ui.StyleId = v.style(ui.Style {
                     color: .Some(if pal.focused { ch_quiet(pal) } else { ch_muted(pal) }),
                     font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center),
-                    text_align: .Some(.Center),
                     text_trim: .Cap,
                 })
                 if shown.len() > 0u64 {
@@ -828,11 +800,10 @@ priv fn bt_draw_workspace(
                         ui.terminal.view_pane(m.panes[pi].state, mut v)
                     }
                 }
-                let wrap_st: ui.StyleId = v.style(ui.Style {
-                    pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 10.0 },
-                })
-                let wrap_box: ui.Box = ui.Box {
-                    style: wrap_st,
+                let wrap_box = ui.Box {
+                    style: v.style(ui.Style {
+                        pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 10.0 },
+                    }),
                     w: .Fill,
                     h: .Fill,
                     align: .End,
@@ -1283,7 +1254,7 @@ priv fn ch_settings_toggle(
         let action = v.style(ui.Style {
             bg: .Some(ui.Color.clear()), hover_bg: .Some(ch_line(pal, 0.035)),
             pressed_bg: .Some(ch_hover(pal)), color: .Some(ch_ink(pal)),
-            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left), text_align: .Some(.Left),
+            font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Left),
             text_trim: .Cap,
             pad: ui.Insets { left: 14.0, top: 0.0, right: 62.0, bottom: 0.0 },
         })
