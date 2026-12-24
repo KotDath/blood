@@ -302,9 +302,9 @@ priv fn pure_reads_only(m: BirModule, mut memo: AbiMemo, c: FnCtx, regs: Vec<Reg
         let ok = match c.f.blocks[b].insts[j].op {
             BirOp.Const { dst, .. } => c.f.blocks[b].insts[j].ownership is Option.None && !writes_shared_dest(regs, dst)
             .LoadPlace { dst, .. } => {
-                // A non-owning `Copy` load passes `retain = false` to `push_place_load` (no
-                // retain, allocation, or slot write); fail closed on unknown types and mismatched
-                // ownership destinations.
+                // A non-owning `Copy` load takes the same non-retaining lowering as `Read`
+                // (`push_place_load` with `retain = false`); fail closed on unknown types and
+                // mismatched ownership destinations.
                 let ok_own = match c.f.blocks[b].insts[j].ownership {
                     .None | .Some(.Read) => true
                     .Some(.Copy { dst: copy_dst, .. }) => copy_dst == dst && dst.to_u64() < nr
