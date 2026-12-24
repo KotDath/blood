@@ -1719,7 +1719,7 @@ test "call_arg_aliases_at answers from blood.place, one place twice shared and t
 }
 
 /// A leaf that only reads its caller's place and returns a scalar promises `nocapture` and, for a
-/// sized pointee, `dereferenceable`; one that can return a view of what it was given keeps
+/// nonzero pointee below 64 bytes, `dereferenceable`; one that can return a view of what it was given keeps
 /// `dereferenceable` and withholds only `nocapture`, because that view outlives the call.
 test "a signature keeps dereferenceable and states nocapture only for a body that lets no pointer out" {
     let m = unit_empty_module()
