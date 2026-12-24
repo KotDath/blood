@@ -11,7 +11,7 @@ runtime is required. HarfBuzz itself is written in C++.
 ## Host tests
 
 Use Blood 0.0.22, CMake 3.18+, Clang, wayland-scanner and development files
-for EGL, GLES, Wayland client/EGL, HarfBuzz, Fontconfig and FreeType. Set
+for EGL, GLES, Wayland client/EGL, xkbcommon, HarfBuzz, Fontconfig and FreeType. Set
 `TEXT_PROTOCOL` to an absolute path to `text-input-unstable-v2.xml` (for
 example from the QtWayland protocol data or Godot's Aurora port).
 
@@ -57,7 +57,8 @@ for size in 86 108 128 172; do
 done
 ```
 
-Inside DevKit, with the target compiler and `rpmbuild` available:
+Inside DevKit, with the target compiler, `rpmbuild`, Meson, Ninja, Bison
+and m4 available (set `-DMESON=/path/to/meson.py` for an unpacked Meson):
 
 ```sh
 cmake -S "$src" -B "$out/sdk-build" -DAURORA_RPM=ON \
@@ -67,12 +68,12 @@ rpm=$(echo "$out"/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0*.rpm)
 rpm-validator -p regular --color never "$rpm"
 ```
 
-`regular` disallows direct system FreeType and HarfBuzz dependencies.
+`regular` disallows direct system FreeType, HarfBuzz and xkbcommon dependencies.
 CMake verifies and builds pinned static sources; for offline builds pass
-`-DFONT_SOURCES=/path/to/archives` containing `freetype.tar.gz` and
-`harfbuzz.tar.gz` matching the hashes in CMakeLists.txt. This software
+`-DFONT_SOURCES=/path/to/archives` containing `freetype.tar.gz`,
+`harfbuzz.tar.gz` and `xkb.tar.gz` matching the hashes in CMakeLists.txt. This software
 includes portions of the FreeType Project (www.freetype.org). See the
-packaged FTL.TXT and HarfBuzz.txt. The generic launcher type produces a
+packaged FTL.TXT, HarfBuzz.txt and xkbcommon.txt. The generic launcher type produces a
 Silica recommendation from the validator.
 
 For ARM64 generate the archive with `-DTARGET_CPU=arm64`, use `aarch64`
@@ -97,7 +98,7 @@ Copy the signed x86_64 package to the emulator's Downloads directory.
 In an unlocked user session:
 
 ```sh
-rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-3.x86_64.rpm"
+rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-4.x86_64.rpm"
 gdbus call --system --dest ru.omp.APM --object-path /ru/omp/APM \
   --method ru.omp.APM.Install "$rpm" '{}'
 # After APM reports success:
@@ -109,7 +110,10 @@ Both `--test` (Mesa surfaceless) and `--wayland-test` inject input and
 check segment pixels, heading ink, field focus, UTF-8 commit and a timed
 wakeup. Check the real seat separately: launch Blood Counter from the
 menu, increment, enter a Cyrillic name, backspace, then reset. The name
-should remain visible. Aurora 5.2.1.200 x86_64 uses Mesa llvmpipe here.
+should remain visible. With a physical keyboard, select the name with
+Ctrl+A, copy with Ctrl+C, type a prefix and paste with Ctrl+V. Test
+hide/restore through the app switcher before closing the card.
+Aurora 5.2.1.200 x86_64 uses Mesa llvmpipe here.
 
 ## Scope
 
@@ -119,7 +123,8 @@ The exported function takes `(width: f32, height: f32) -> u8` and calls
 the counter. Provide matching desktop and spec files for a different ID.
 
 The host handles one maximized window, one touch contact or left mouse
-button, wheel, system IME and hide/restore/close. Interactive scale uses
+button, wheel, hardware keys via the compositor's XKB map, UTF-8 Wayland
+clipboard (up to 1 MiB), system IME and hide/restore/close. Interactive scale uses
 the short edge divided by 360, clamped to 1–3, times the user zoom.
 Scripted tests use 2 px/pt. The IME cursor ABI carries selection offsets
 without surrounding text; predictive replacement is limited.
@@ -130,5 +135,5 @@ and shadows, triangles, uploaded RGBA images, strokes, Unicode icon
 fallbacks and text. Limits: 256 image slots, 512 clips/runs/icons combined,
 4096 glyphs per pass. Curved dash spacing uses the curve parameter and
 rounded shadows use a distance approximation. Glass, frost, custom materials,
-external textures, hardware keyboard, clipboard, accessibility and desktop
+external textures, hardware key repeat, accessibility and desktop
 multi-window services remain unsupported.

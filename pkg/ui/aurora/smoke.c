@@ -7,6 +7,7 @@
 #include <string.h>
 #ifdef AURORA_COUNTER
 #include "input.h"
+#include "clipboard.h"
 #include "text-input-v2.h"
 #include "surface.h"
 #include "../ui_host_abi.h"
@@ -27,6 +28,7 @@ typedef struct {
     int width, height;
 #ifdef AURORA_COUNTER
     AuroraInput input;
+    AuroraClipboard clipboard;
     float zoom;
     bool hidden;
     AuroraQuads *renderer;
@@ -52,6 +54,8 @@ static void global(void *data, struct wl_registry *reg, uint32_t id,
 #ifdef AURORA_COUNTER
     if (!w->scripted && !strcmp(name, "wl_seat") && !w->input.seat)
         input_bind(&w->input, reg, id);
+    if (!w->scripted && !strcmp(name, "wl_data_device_manager") && !w->clipboard.manager)
+        w->clipboard.manager = wl_registry_bind(reg,id,&wl_data_device_manager_interface,1);
     if (!w->scripted && !strcmp(name, "zwp_text_input_manager_v2") && !w->input.manager)
         w->input.manager = wl_registry_bind(reg, id, &zwp_text_input_manager_v2_interface, 1);
     if (!w->scripted && !strcmp(name, "qt_surface_extension") && !w->extension)
@@ -129,6 +133,7 @@ static bool open_window(Window *w) {
 #ifdef AURORA_COUNTER
     w->input.surface = w->surface;
     ime_open(&w->input);
+    clipboard_open(&w->clipboard,w->input.seat);
 #endif
     w->role = wl_shell_get_shell_surface(w->shell, w->surface);
     if (!w->role || wl_shell_surface_add_listener(w->role, &events, w) < 0) return false;
@@ -152,6 +157,7 @@ static bool open_window(Window *w) {
 
 static void close_window(Window *w) {
 #ifdef AURORA_COUNTER
+    clipboard_close(&w->clipboard);
     input_close(&w->input);
     if (w->extended) qt_extended_surface_destroy(w->extended);
     if (w->extension) qt_surface_extension_destroy(w->extension);
@@ -205,7 +211,7 @@ uint64_t blood_ui_open(uint64_t width, uint64_t height, const uint8_t *title, ui
 uint64_t blood_ui_close(uint64_t host) {
     if (!active || host!=(uintptr_t)active) return 0;
     active->opened=false;
-    return 1;
+    return 0;
 }
 
 uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t cap) {
@@ -229,7 +235,7 @@ uint64_t blood_ui_poll(uint64_t host, uint64_t wait, HostEvent *next, uint64_t c
         w->failed=true;
     if (w->failed) *next=(HostEvent){.kind=10,.t_ns=input_now()};
     if (w->scripted && w->step==7 && (next->kind!=1 || next->t_ns<deadline)) w->failed=true;
-    w->payload_len=next->kind==16 ? next->a : next->kind==15 ? next->b : 0;
+    w->payload_len=next->kind==16 ? (uint32_t)next->a : next->kind==15 ? next->mods : 0;
     return 1;
 }
 
@@ -281,8 +287,14 @@ uint64_t blood_ui_set_overlay_hits(uint64_t h,const ClipRect *r,uint64_t n,uint6
 }
 uint64_t blood_ui_toggle_fullscreen(uint64_t h) { (void)h;return 0; }
 uint64_t blood_ui_panel_origin(uint64_t h,float *xy,uint64_t n) { (void)h;(void)xy;(void)n;return 0; }
-uint64_t blood_ui_clipboard_read(uint64_t h,uint8_t *s,uint64_t n) { (void)h;(void)s;(void)n;return 0; }
-uint64_t blood_ui_clipboard_write(uint64_t h,const uint8_t *s,uint64_t n) { (void)h;(void)s;(void)n;return 0; }
+uint64_t blood_ui_clipboard_read(uint64_t h,uint8_t *s,uint64_t n) {
+    Window *w=(Window *)(uintptr_t)h;
+    return clipboard_read(&w->clipboard,w->display,s,n);
+}
+uint64_t blood_ui_clipboard_write(uint64_t h,const uint8_t *s,uint64_t n) {
+    Window *w=(Window *)(uintptr_t)h;
+    return clipboard_write(&w->clipboard,w->input.selection_serial,s,n);
+}
 uint64_t blood_ui_a11y_update(uint64_t h,const A11yNode *a,uint64_t n,const uint64_t *r,uint64_t m,
                               const uint8_t *s,uint64_t l,uint64_t f,uint64_t c) {
     (void)h;(void)a;(void)n;(void)r;(void)m;(void)s;(void)l;(void)f;(void)c;return 0;

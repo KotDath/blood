@@ -82,6 +82,7 @@ static void down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t t
     AuroraInput *in = data;
     if (surface != in->surface || in->touching || in->pressed) return;
     in->finger = id;
+    in->selection_serial = serial;
     in->touching = true;
     in->tx = coord(in,x);
     in->ty = coord(in,y);
@@ -145,6 +146,7 @@ static void button(void *data, struct wl_pointer *p, uint32_t serial, uint32_t t
     AuroraInput *in = data;
     if (!in->inside || in->touching || code != 0x110) return; // BTN_LEFT
     in->pressed = state == WL_POINTER_BUTTON_STATE_PRESSED;
+    in->selection_serial = serial;
     input_push(in, in->pressed ? DOWN : UP, in->px, in->py);
 }
 
@@ -159,6 +161,7 @@ static void axis(void *data, struct wl_pointer *p, uint32_t time, uint32_t dir, 
 
 static void capabilities(void *data, struct wl_seat *seat, uint32_t caps) {
     AuroraInput *in = data;
+    keyboard_bind(in, seat, caps & WL_SEAT_CAPABILITY_KEYBOARD);
     static const struct wl_touch_listener fingers = {
         .down = down, .motion = motion, .up = up, .cancel = cancel, .frame = frame};
     static const struct wl_pointer_listener mouse = {

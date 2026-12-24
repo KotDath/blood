@@ -8,12 +8,18 @@ typedef struct {
     struct wl_seat *seat;
     struct wl_touch *touch;
     struct wl_pointer *pointer;
+    struct wl_keyboard *keyboard;
+    struct xkb_state *keys;
+    uint32_t selection_serial, mods;
+    bool keyboard_focus;
     HostEvent queue[32];
     char *payload[32];
     struct zwp_text_input_manager_v2 *manager;
     struct zwp_text_input_v2 *ime;
     uint32_t serial;
     bool entered, focused, enabled, composing;
+    int32_t preedit_cursor;
+    bool have_cursor;
     char surrounding[4097];
     size_t caret, anchor;
     unsigned head, length;
@@ -22,6 +28,7 @@ typedef struct {
 } AuroraInput;
 
 void input_bind(AuroraInput *in, struct wl_registry *reg, uint32_t id);
+void keyboard_bind(AuroraInput *in, struct wl_seat *seat, bool available);
 void input_close(AuroraInput *in);
 void input_push(AuroraInput *in, uint32_t kind, int32_t x, int32_t y);
 uint64_t input_now(void);

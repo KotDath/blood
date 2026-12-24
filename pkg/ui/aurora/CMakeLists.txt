@@ -17,9 +17,11 @@ if(AURORA_RPM)
     include(FetchContent)
     set(FONT_SOURCES "https://codeload.github.com" CACHE STRING "Base URL or directory with pinned archives")
     if(IS_DIRECTORY "${FONT_SOURCES}")
+        set(xkb_url "${FONT_SOURCES}/xkb.tar.gz")
         set(ft_url "${FONT_SOURCES}/freetype.tar.gz")
         set(hb_url "${FONT_SOURCES}/harfbuzz.tar.gz")
     else()
+        set(xkb_url "${FONT_SOURCES}/xkbcommon/libxkbcommon/tar.gz/refs/tags/xkbcommon-1.11.0")
         set(ft_url "${FONT_SOURCES}/freetype/freetype/tar.gz/refs/tags/VER-2-14-1")
         set(hb_url "${FONT_SOURCES}/harfbuzz/harfbuzz/tar.gz/refs/tags/12.3.2")
     endif()
@@ -34,17 +36,43 @@ if(AURORA_RPM)
     set(HB_HAVE_FREETYPE ON CACHE BOOL "" FORCE)
     set(HB_BUILD_SUBSET OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(ft hb)
+    FetchContent_Declare(xkb URL "${xkb_url}"
+        URL_HASH SHA256=78a6b14f16e9a55025978c252e53ce9e16a02bfdb929550b9a0db5af87db7e02)
+    FetchContent_MakeAvailable(xkb)
+    find_program(MESON meson REQUIRED)
+    find_program(NINJA ninja REQUIRED)
+    set(cross_args "")
+    if(CMAKE_CROSSCOMPILING)
+        file(WRITE "${CMAKE_BINARY_DIR}/xkb-cross.ini"
+            "[binaries]\nc = '${CMAKE_C_COMPILER}'\nar = '${CMAKE_AR}'\nstrip = '${CMAKE_STRIP}'\n"
+            "[host_machine]\nsystem = 'linux'\ncpu_family = '${CMAKE_SYSTEM_PROCESSOR}'\n"
+            "cpu = '${CMAKE_SYSTEM_PROCESSOR}'\nendian = 'little'\n")
+        set(cross_args --cross-file "${CMAKE_BINARY_DIR}/xkb-cross.ini")
+    endif()
+    set(XKB_INCLUDE "${xkb_SOURCE_DIR}/include")
+    set(xkb_lib "${xkb_BINARY_DIR}/libxkbcommon.a")
+    add_custom_command(OUTPUT "${xkb_lib}"
+        COMMAND "${MESON}" setup "${xkb_BINARY_DIR}" "${xkb_SOURCE_DIR}" ${cross_args}
+            --default-library=static --buildtype=release -Denable-tools=false
+            -Denable-x11=false -Denable-docs=false -Denable-wayland=false
+            -Denable-xkbregistry=false -Denable-bash-completion=false
+        COMMAND "${NINJA}" -C "${xkb_BINARY_DIR}" libxkbcommon.a
+        DEPENDS "${xkb_SOURCE_DIR}/meson.build" VERBATIM)
+    add_custom_target(aurora-xkb DEPENDS "${xkb_lib}")
+    configure_file("${xkb_SOURCE_DIR}/LICENSE" xkbcommon.txt COPYONLY)
     set(HB_INCLUDE "${hb_SOURCE_DIR}/src")
     set(font_libs harfbuzz freetype)
     configure_file("${ft_SOURCE_DIR}/docs/FTL.TXT" FTL.TXT COPYONLY)
     configure_file("${hb_SOURCE_DIR}/COPYING" HarfBuzz.txt COPYONLY)
 else()
+    find_path(XKB_INCLUDE xkbcommon/xkbcommon.h REQUIRED)
+    set(xkb_lib -l:libxkbcommon.so.0)
     find_path(HB_INCLUDE hb-ft.h PATH_SUFFIXES harfbuzz REQUIRED)
     find_package(Freetype REQUIRED)
     set(font_libs -l:libharfbuzz.so.0 Freetype::Freetype)
 endif()
 find_package(Fontconfig REQUIRED)
-add_executable(${PROJECT_NAME} smoke.c gles.c input.c ime.c text.c)
+add_executable(${PROJECT_NAME} smoke.c gles.c input.c keyboard.c clipboard.c ime.c text.c)
 function(add_protocol name xml)
     set(proto "${CMAKE_CURRENT_BINARY_DIR}/${name}")
     add_custom_command(OUTPUT "${proto}.h" "${proto}.c"
@@ -60,10 +88,10 @@ set_target_properties(${PROJECT_NAME} PROPERTIES BUILD_WITH_INSTALL_RPATH YES
 target_link_options(${PROJECT_NAME} PRIVATE -Wl,--disable-new-dtags)
 target_compile_definitions(${PROJECT_NAME} PRIVATE AURORA_COUNTER AURORA_ENTRY=${AURORA_ENTRY}
     AURORA_APP_ID="${PROJECT_NAME}")
-target_include_directories(${PROJECT_NAME} PRIVATE "${HB_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}")
+target_include_directories(${PROJECT_NAME} PRIVATE "${HB_INCLUDE}" "${XKB_INCLUDE}" "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_options(${PROJECT_NAME} PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(${PROJECT_NAME} PRIVATE "${CORE_ARCHIVE}" EGL GLESv2
-    wayland-egl wayland-client ${font_libs} Fontconfig::Fontconfig m pthread)
+    wayland-egl wayland-client ${xkb_lib} ${font_libs} Fontconfig::Fontconfig m pthread)
 install(TARGETS ${PROJECT_NAME} DESTINATION bin)
 enable_testing()
 add_executable(aurora-render-test smoke.c gles.c)
@@ -76,6 +104,7 @@ if(AURORA_ENTRY STREQUAL "blood_aurora_counter")
     set_tests_properties(counter PROPERTIES ENVIRONMENT "EGL_PLATFORM=surfaceless" TIMEOUT 20)
 endif()
 if(AURORA_RPM)
+    add_dependencies(${PROJECT_NAME} aurora-xkb)
     configure_file("../../../LICENSE" LICENSE COPYONLY)
     configure_file("rpm/${PROJECT_NAME}.desktop" "${PROJECT_NAME}.desktop" COPYONLY)
     add_custom_target(rpm

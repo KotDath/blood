@@ -1,5 +1,6 @@
 #include "input.h"
 #include "text-input-v2.h"
+#include "../ui_ime.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,11 +67,15 @@ static void send_text(AuroraInput *in, const char *s, bool marked) {
     size_t n = strlen(s);
     if (n > 4096) return;
     unsigned slot = (in->head + in->length) % 32;
-    input_push(in, marked ? 15 : 16, n, marked ? n : 0);
+    size_t pos=n;
+    if (marked && in->have_cursor && in->preedit_cursor>=0 && (size_t)in->preedit_cursor<n)
+        pos=ui_utf8_clamp((const uint8_t *)s,n,in->preedit_cursor);
+    in->have_cursor=false;
+    input_push(in, marked ? 15 : 16, marked ? pos : n, marked ? pos : ui_utf8_first_scalar((const uint8_t *)s,n));
     if (in->failed) return;
     in->payload[slot] = strdup(s);
     if (!in->payload[slot]) in->failed = true;
-    in->queue[slot].mods = marked ? n != 0 : in->composing;
+    in->queue[slot].mods = marked ? n : in->composing;
     in->composing = marked && n;
 }
 static void preedit(void *data, TextInput *ti, const char *s, const char *fallback) {
@@ -111,7 +116,12 @@ static void panel(void *d, TextInput *t, uint32_t s, int32_t x, int32_t y, int32
 static void style(void *d, TextInput *t, uint32_t i, uint32_t n, uint32_t s) {
     (void)d; (void)t; (void)i; (void)n; (void)s;
 }
-static void cursor(void *d, TextInput *t, int32_t i) { (void)d; (void)t; (void)i; }
+static void cursor(void *d, TextInput *t, int32_t i) {
+    (void)t;
+    AuroraInput *in=d;
+    in->preedit_cursor=i;
+    in->have_cursor=true;
+}
 static void range(void *d, TextInput *t, int32_t a, int32_t b) { (void)d; (void)t; (void)a; (void)b; }
 static void map(void *d, TextInput *t, struct wl_array *a) { (void)d; (void)t; (void)a; }
 static void language(void *d, TextInput *t, const char *s) { (void)d; (void)t; (void)s; }
