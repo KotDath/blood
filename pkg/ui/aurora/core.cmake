@@ -34,6 +34,9 @@ function(insert_before file anchor code)
     file(WRITE "${path}" "${src}")
 endfunction()
 insert_before(host/abi.blood "    fn set_ime_cursor(" [=[    fn aurora_surrounding(host: u64, text: [u8], caret: u64, anchor: u64) -> u64 = "blood_ui_aurora_surrounding"]=])
+insert_before(host/abi.blood "    fn set_ime_cursor(" [=[    fn aurora_dialog(op: u64, mut out: [u8]) -> i32 = "blood_ui_aurora_dialog"
+    fn aurora_share(name: [u8], text: [u8]) -> u64 = "blood_ui_aurora_share"
+    fn aurora_effects(host: u64, opacity_milli: u64, radius_pt: u64) -> u64 = "blood_ui_aurora_effects"]=])
 insert_before(window/run.blood "    sh.flush_with_anim(bytes," [=[    flush_ime(mut sh)
     ui.engine.aurora_sync_field(w, sh.core.host_handle())]=])
 configure_file("${CMAKE_CURRENT_LIST_DIR}/surrounding.blood.in" "${stage}/pkg/ui/slab/aurora_context.blood" COPYONLY)

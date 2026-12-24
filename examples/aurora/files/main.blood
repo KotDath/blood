@@ -1,7 +1,14 @@
 namespace ui.aurora
 
-priv enum Msg { Open, Cancel, Folder, Up, Prev, Next, Pick { rev: u64, index: u64 } }
-priv struct App { picker: Picker, selected: str = "", showing: bool = true }
+priv enum Msg { Open, Cancel, Folder, Up, Prev, Next, Pick { rev: u64, index: u64 }, System { mode: u64 }, Poll, Share, Effects }
+priv struct App {
+    picker: Picker
+    selected: str = ""
+    showing: bool = false
+    waiting: bool = false
+    effects: bool = false
+    status: str = ""
+}
 
 priv fn button(mut v: ui.View<Msg>, key: str, text: str, move msg: Msg) {
     let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x254967u32, 1.0)),
@@ -15,7 +22,10 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
     let text = v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0)), font: ui.Font.sized(17.0, ui.FACE_MEDIUM) })
     let row = ui.Box { w: .Fill, h: .Hug, gap: 6.0 }
     v.col("root", ui.Box { style: pad, w: .Fill, h: .Fill, gap: 10.0 }) { v =>
-        if s.showing {
+        if s.waiting {
+            v.text_box("wait", "Waiting for system dialog", .Fill, .Fixed(48.0), text)
+            button(mut v, "cancel", "Cancel", .Cancel)
+        } else if s.showing {
             v.text_box("dir", p.dir, .Fill, .Fixed(48.0), text)
             v.row("actions", row) { v =>
                 if p.parents.len() > 0 { button(mut v, "up", "Up", .Up) }
@@ -42,21 +52,82 @@ priv fn draw(s: App, mut v: ui.View<Msg>) {
             }
         } else {
             v.text_box("selection", if s.selected.len > 0 { s.selected } else { "Nothing selected" }, .Fill, .Fixed(100.0), text)
-            button(mut v, "open", "Choose a file or folder", .Open)
+            button(mut v, "file", "Open file", .System { mode: 0 })
+            button(mut v, "folder", "Choose folder", .System { mode: 1 })
+            button(mut v, "save", "Choose save location", .System { mode: 2 })
+            button(mut v, "open", "Browse app files", .Open)
+            if s.selected.ends_with(".txt") {
+                button(mut v, "share", "Share text file", .Share)
+            }
+            button(mut v, "effects", if s.effects { "Restore opaque window" } else { "Rounded translucent window" }, .Effects)
+            v.text_box("status", s.status, .Fill, .Fixed(90.0), text)
         }
     }
 }
 
-priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs } {
+priv fn share_text(path: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    if !path.ends_with(".txt") { return false }
+    let data = try { std.sys.Fs.read_regular_bounded_nofollow(path, 1048576)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let name = std.bytes.Bytes.with_capacity(12)
+    name.push_str("Document.txt")
+    ui.WindowHost.aurora_share(name.view_of(), data.view_of()) == 1
+}
+
+priv fn update(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { std.sys.Fs, ui.WindowHost } {
     match msg {
-        .Open => { refresh(mut s.picker); s.showing = true }
-        .Cancel => s.showing = false
-        .Folder => { s.selected = s.picker.dir.clone(); s.showing = false }
+        .Open => { refresh(mut s.picker); s.showing = true; s.status = "" }
+        .System { mode } => {
+            let buf: [u8; 1] = [0u8]
+            if ui.WindowHost.aurora_dialog(mode, mut buf) == -2 {
+                s.waiting = true
+                cmds.after(std.time.millis(100), .Poll)
+            } else if mode == 2 {
+                s.status = "System save dialog unavailable"
+            } else {
+                refresh(mut s.picker)
+                s.picker.error = "System picker unavailable. App files:"
+                s.showing = true
+            }
+        }
+        .Poll => {
+            if s.waiting {
+                provide { std.mem.Arena } {
+                    let buf: [u8] = std.slice.new<u8>(4096, 0)
+                    let n = ui.WindowHost.aurora_dialog(3, mut buf)
+                    s.waiting = n == -2
+                    if s.waiting { cmds.after(std.time.millis(100), .Poll) }
+                    else if n > 0 && n < 4096 {
+                        s.selected = std.text.from_utf8_lossy(buf[0u64..n.to_u64()])
+                        s.status = "Selected in system dialog"
+                    } else { s.status = if n == 0 { "Cancelled" } else { "Cannot use selection" } }
+                }
+            }
+        }
+        .Effects => {
+            let alpha: u64 = if s.effects { 1000 } else { 820 }
+            let radius: u64 = if s.effects { 0 } else { 36 }
+            if ui.WindowHost.aurora_effects(0, alpha, radius) == 1 { s.effects = !s.effects }
+        }
+        .Share => {
+            s.status = if share_text(s.selected) { "Share dialog requested" } else { "Cannot share this file" }
+        }
+        .Cancel => {
+            if s.waiting {
+                let buf: [u8; 1] = [0u8]
+                let _ = ui.WindowHost.aurora_dialog(4, mut buf)
+                s.waiting = false
+            }
+            s.showing = false
+            s.status = ""
+        }
+        .Folder => { s.selected = s.picker.dir.clone(); s.showing = false; s.status = "" }
         .Up => up(mut s.picker)
         .Prev => { if s.picker.page >= 50 { s.picker.page -= 50 } }
         .Next => { if s.picker.page + 50 < s.picker.entries.len() { s.picker.page += 50 } }
         .Pick { rev, index } => {
-            if choose(mut s.picker, rev, index) is .Some(path) { s.selected = move path; s.showing = false }
+            if choose(mut s.picker, rev, index) is .Some(path) { s.selected = move path; s.showing = false; s.status = "" }
         }
     }
     cmds

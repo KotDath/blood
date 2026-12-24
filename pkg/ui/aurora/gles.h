@@ -3,7 +3,7 @@
 #include "../mac/ui_types.h"
 
 typedef struct {
-    GLuint program, vao, instances, clips;
+    GLuint program, vao, instances, clips, mask_program;
     GLuint canvas, canvas_vao;
     GLuint image_program, image_vao, textures[256], external[64], backdrop;
     GLint viewport, scale;
@@ -38,6 +38,7 @@ bool aurora_text_draw(AuroraText *t, const TextRun *runs, size_t count,
 
 // Requires a current ES 3 context. The caller owns the framebuffer and viewport.
 bool aurora_quads_init(AuroraQuads *q);
+bool aurora_window_mask(AuroraQuads *q,float width,float height,float radius,float opacity);
 void aurora_quads_destroy(AuroraQuads *q);
 bool aurora_quads_draw(const AuroraQuads *q, const QuadInst *items, size_t count,
                        const ClipRect *clips, size_t clip_count,

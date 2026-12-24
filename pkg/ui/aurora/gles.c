@@ -372,6 +372,38 @@ static bool attach(GLuint program, GLenum kind, const char *src) {
     return ok != 0;
 }
 
+// Multiply the premultiplied surface by a rounded-rectangle coverage mask.
+// Wayland composites the resulting alpha. No framebuffer copy is needed.
+bool aurora_window_mask(AuroraQuads *q,float width,float height,float radius,float opacity) {
+    if (!q->mask_program) {
+        GLuint p=glCreateProgram();
+        if (!p) return false;
+        GLint linked=0;
+        if (attach(p,GL_VERTEX_SHADER,
+            "#version 300 es\nout highp vec2 uv;\n"
+            "void main(){uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2);gl_Position=vec4(uv*2.-1.,0.,1.);}") &&
+            attach(p,GL_FRAGMENT_SHADER,
+            "#version 300 es\nprecision highp float;in vec2 uv;uniform vec4 params;out vec4 color;\n"
+            "void main(){vec2 dim=params.xy;float r=min(params.z,min(dim.x,dim.y)*.5);"
+            "vec2 q=abs(uv-.5)*dim-dim*.5+r;"
+            "float d=length(max(q,0.))+min(max(q.x,q.y),0.)-r;"
+            "color=vec4(params.w*clamp(.5-d,0.,1.));}")) {
+            glLinkProgram(p);
+            glGetProgramiv(p,GL_LINK_STATUS,&linked);
+        }
+        if (!linked) { glDeleteProgram(p); return false; }
+        q->mask_program=p;
+    }
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ZERO,GL_SRC_ALPHA);
+    glUseProgram(q->mask_program);
+    glUniform4f(glGetUniformLocation(q->mask_program,"params"),width,height,radius,opacity);
+    glBindVertexArray(0);
+    glDrawArrays(GL_TRIANGLES,0,3);
+    glBlendFunc(GL_ONE,GL_ONE_MINUS_SRC_ALPHA);
+    return glGetError()==GL_NO_ERROR;
+}
+
 static const char plain[]="vec4 blood_material(uint slot,vec2 uv,vec2 size,vec4 fill){return fill;}\n";
 
 // Keep the previous program and uniform locations live until linking succeeds.
@@ -434,6 +466,7 @@ uint64_t aurora_reload_status(const AuroraQuads *q,uint8_t *out,size_t cap) {
 }
 
 void aurora_quads_destroy(AuroraQuads *q) {
+    glDeleteProgram(q->mask_program);
     glDeleteTextures(256,q->textures);
     glDeleteTextures(64,q->external);
     glDeleteTextures(1,&q->backdrop);

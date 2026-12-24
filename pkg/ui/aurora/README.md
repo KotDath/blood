@@ -130,7 +130,8 @@ This API changes the quad material function only.
 ## Host tests
 
 Use Blood 0.0.22, CMake 3.18+, Clang, wayland-scanner and development files
-for EGL, GLES, Wayland client/EGL, xkbcommon, HarfBuzz, Fontconfig, libpng and FreeType.
+for EGL, GLES, Wayland client/EGL, xkbcommon, HarfBuzz, Fontconfig, libpng,
+FreeType and libdbus-1. Install pkg-config and dbus-run-session for host tests.
 The bundled `text-input-unstable-v2.xml` is the unmodified protocol from
 Qt 6.10.3's Wayland protocol data, with its license in the XML. Override
 `TEXT_PROTOCOL` only when testing another copy.
@@ -343,6 +344,37 @@ Alignment, level change and generic feedback use the system drag-boundary,
 weak press and press events. Success indicates NGF accepted the event;
 the profile and device determine whether the user feels it.
 
+### System dialogs and surface effects
+
+`core.cmake` adds three Aurora-only methods to the staged `ui.WindowHost`.
+See `examples/aurora/files` for the event loop and error handling.
+
+* `aurora_dialog(op, mut out)` requests an XDG FileChooser dialog: 0 opens
+  a file, 1 selects a directory and 2 selects a save destination. No file
+  is written. Only one request per UI thread may be active. A result of
+  -2 means pending: use `Cmds.after` to poll with op 3 and a 4096-byte
+  buffer. Positive results count UTF-8 bytes of a single local path.
+  Zero means cancelled; -1 means unavailable or invalid. Op 4 cancels
+  the current request. The initial D-Bus call waits up to 1500 ms for
+  acknowledgement; user interaction is asynchronous. The `dialogs` test
+  uses a private session bus and a simulated portal.
+* `aurora_share(name, text)` asks the Aurora system share sheet to share
+  nonempty UTF-8 text up to 1 MiB. It sends a copy and a leaf name, so
+  the recipient needs no access to the original path. Call only on explicit
+  user action. A return value of 1 acknowledges the D-Bus request; the
+  system handles cancellation, available targets and delivery.
+* `aurora_effects(host, opacity_milli, radius_pt)` sets whole-window alpha
+  (0–1000) and rounded corners (0–512 logical points). Host 0 addresses
+  the primary window. Restore defaults with `(0, 1000, 0)`. GLES applies
+  premultiplied coverage in one pass. The compositor chooses what shows
+  through the surface; a maximized window may have a black background.
+  This does not blur other applications. The input region stays rectangular.
+
+`Window.set_visible` requests raise/lower through `qt_extended_surface`;
+`Window.set_window_level` requests normal or floating stacking. Compositor
+policy determines whether those requests take effect. Lowering a surface
+does not guarantee it becomes hidden.
+
 The 5.2.1.200 emulator exposes neither an AT-SPI bus nor an XDG desktop
 FileChooser portal. The Documents portal alone cannot show a picker.
 `examples/aurora/files` demonstrates an in-app Blood picker for files and
@@ -356,4 +388,4 @@ and [SafeZoneRect](https://developer.auroraos.ru/doc/5.2.0/software_development/
 interfaces require Silica/QML. Keep accessibility disabled until there is
 a supported service for registering the accessible tree and its events.
 The ABI also includes optional operations that return unsupported, including
-native window glass, accessibility, global hotkeys and window levels.
+native window glass, accessibility, global hotkeys and elevated system levels.

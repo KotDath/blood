@@ -15,5 +15,13 @@
       <arg name="value" type="array"/>
     </event>
     <event name="close"/>
+    <!-- Preserve the v1 request opcodes even for unused requests. -->
+    <request name="update_generic_property">
+      <arg name="key" type="string"/><arg name="value" type="array"/>
+    </request>
+    <request name="set_content_orientation_mask"><arg name="orientation" type="int"/></request>
+    <request name="set_window_flags"><arg name="flags" type="int"/></request>
+    <request name="raise"/>
+    <request name="lower"/>
   </interface>
 </protocol>

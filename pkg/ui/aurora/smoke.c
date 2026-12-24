@@ -10,7 +10,9 @@
 #ifdef AURORA_APP
 #include "input.h"
 #include "wake.h"
+void aurora_dialog_close(void);
 #include <poll.h>
+#include <errno.h>
 #include <png.h>
 #include <unistd.h>
 #include "../ui_ime.h"
@@ -44,6 +46,7 @@ typedef struct {
     uint64_t handle;
     EGLSurface target;
     bool secondary;
+    float opacity,radius;
     struct wl_output *output;
     int output_transform;
     AuroraClipboard clipboard;
@@ -594,6 +597,8 @@ uint64_t blood_ui_open(uint64_t width, uint64_t height, const uint8_t *title, ui
     active->requested_height=height;
     resize_scene(active);
     active->opened=true;
+    w->opacity=1.f;
+    w->radius=0.f;
     active->light=(kind&UI_WINDOW_LIGHT)!=0;
     blood_ui_set_title(w->handle,title,len);
     return w->handle;
@@ -603,6 +608,7 @@ uint64_t blood_ui_close(uint64_t host) {
     if (!live_host(host)) return 0;
     active->opened=false;
     opened--;
+    if (!opened) aurora_dialog_close();
     if (active->secondary) {
         for (unsigned i=1;i<AURORA_WINDOWS;i++) if (windows[i]==active) windows[i]=NULL;
         release_secondary(active);
@@ -714,7 +720,26 @@ uint64_t blood_ui_font_metrics(uint64_t host,float pt,uint64_t face,float *out,u
 
 // Optional desktop services are not advertised.
 uint64_t blood_ui_gpu_fence(uint64_t h,uint64_t t) { (void)h;(void)t;return 0; }
-uint64_t blood_ui_set_visible(uint64_t h,uint64_t v) { (void)h;return v==1; }
+uint64_t blood_ui_set_visible(uint64_t h,uint64_t v) {
+    if (!live_host(h) || v>1) return 0;
+    if (!active->extended) return v==1;
+    if (v) qt_extended_surface_raise(active->extended);
+    else qt_extended_surface_lower(active->extended);
+    return wl_display_flush(active->display)>=0 || errno==EAGAIN;
+}
+uint64_t blood_ui_set_window_level(uint64_t h,uint64_t level) {
+    if (level>1 || !live_host(h) || !active->extended) return 0;
+    qt_extended_surface_set_window_flags(active->extended,level?2:0);
+    return wl_display_flush(active->display)>=0 || errno==EAGAIN;
+}
+uint64_t blood_ui_aurora_effects(uint64_t host,uint64_t opacity_milli,uint64_t radius_pt) {
+    if (!host && windows[0]) host=windows[0]->handle;
+    if (opacity_milli>1000 || radius_pt>512 || !live_host(host)) return 0;
+    active->opacity=opacity_milli*.001f;
+    active->radius=radius_pt;
+    resize_scene(active);
+    return 1;
+}
 uint64_t blood_ui_set_min_size(uint64_t h,float x,float y) { (void)h;(void)x;(void)y;return 0; }
 uint64_t blood_ui_set_overlay_hits(uint64_t h,const ClipRect *r,uint64_t n,uint64_t b) {
     (void)h;(void)r;(void)n;(void)b;return 0;
@@ -773,6 +798,8 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
         if (!aurora_text_draw(w->text,runs,nr,icons,ni,layer,band,bytes,len,clips,nc,w->width,w->height,scale,w->light)) return false;
     }
 #undef SPANS
+    if ((w->opacity<1.f || w->radius>0) &&
+        !aurora_window_mask(w->renderer,w->width,w->height,w->radius*scale,w->opacity)) return false;
     if (w->scripted && w->motion && w->step>=3) {
         // Sample the selection pill above the text baseline, in logical points.
         GLubyte row[384*4];
@@ -868,7 +895,15 @@ static bool windows_test(void) {
     if (blood_ui_post_event(a,100,0,0,0) || !blood_ui_post_event(b,101,0,0,0)) return false;
     blood_ui_wait(500);
     if (!live_host(b) || !wake_next(active->input.wake_fd,&ev) || ev.kind!=101) return false;
+    if (!blood_ui_aurora_effects(b,750,28) || blood_ui_aurora_effects(b,1001,28)) return false;
     blood_ui_present_frame(b,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,NULL,0,UI_PRESENT_OFFSCREEN,0);
+    uint8_t corner[4],center[4];
+    glBindFramebuffer(GL_FRAMEBUFFER,active->fbo);
+    glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,corner);
+    glReadPixels(active->frame_width/2,active->frame_height/2,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
+    glBindFramebuffer(GL_FRAMEBUFFER,0);
+    if (corner[3] || center[3]<190 || center[3]>192 || center[0]!=center[3]) return false;
+    if (active->extended && (!blood_ui_set_window_level(b,0) || !blood_ui_set_visible(b,1))) return false;
     uint8_t path[]="/tmp/blood-window-XXXXXX";
     int fd=mkstemp((char *)path);
     if (fd<0) return false;
@@ -1126,6 +1161,7 @@ int main(int argc, char **argv) {
         printf("NGF accepted: %d\n",feedback_play(w.feedback,UI_HAPTIC_LEVEL_CHANGE));
 #endif
     uint8_t exit_code=multi ? !windows_test() : AURORA_ENTRY(content_width(&w)/w.input.scale,content_height(&w)/w.input.scale);
+    aurora_dialog_close();
     for (unsigned i=1;i<AURORA_WINDOWS;i++) if (windows[i]) release_secondary(windows[i]);
     wake_close(w.handle);
     windows[0]=active=NULL;
