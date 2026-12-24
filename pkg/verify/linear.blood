@@ -228,12 +228,6 @@ priv fn build_client_order<A>(calls: Vec<Call<A>>, sub: Vec<u64>, req: buf<bool>
     ClientOrder { prev_req, cli_id, cli_ord, n_clients: if n == 0 { 0 } else { c_count + 1 } }
 }
 
-/// Whether the calls `sub` names linearize from some initial state, respecting both real-time
-/// intervals and per-client program order (even on tied timestamps such as `[T, T]` -> `[T, T]`).
-/// Each configuration entered (and each coupled root tried) is counted in `budget` against
-/// `budget.limit`. A call not in `need` OR indeterminate (`return_t is .None`, `:info`) is
-/// optional: its return is `EventTime.Open`, may take effect at any point at or after `invoke_t`
-/// or never take effect, and if linearized must still respect real-time and client order.
 priv struct TupleKey { priv ids: Vec<u64> }
 
 impl std.Eq for TupleKey {
@@ -270,6 +264,12 @@ priv fn advance_odometer(mut odom: buf<u64>, k: u64, r: u64) -> bool {
     }
 }
 
+/// Whether the calls `sub` names linearize from some initial state, respecting both real-time
+/// intervals and per-client program order (even on tied timestamps such as `[T, T]` -> `[T, T]`).
+/// Each configuration entered (and each coupled root tried) is counted in `budget` against
+/// `budget.limit`. A call not in `need` OR indeterminate (`return_t is .None`, `:info`) is
+/// optional: its return is `EventTime.Open`, may take effect at any point at or after `invoke_t`
+/// or never take effect, and if linearized must still respect real-time and client order.
 priv fn decide_in<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone>(m: M, calls: Vec<Call<A>>, sub: Vec<u64>, comp_keys: Vec<u64>, need: buf<bool>, mut budget: SearchBudget) -> Decide {
     let coupled: bool = comp_keys.len() > 1u64
     let k_keys: u64 = comp_keys.len()
@@ -753,7 +753,7 @@ priv fn shrink_history<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.
 
 impl<M: Model<S, A>, S: std.Clone + std.Eq + std.Hash, A: std.Clone> Judge for HistoryJudge<M, S, A> {
     fn run(j: Self, mut tr: Trial) -> Check {
-        let budget: SearchBudget = SearchBudget.new(j.max_configs)
+        let budget = SearchBudget.new(j.max_configs)
         match run_history_judge<M, S, A>(j, mut tr, mut budget) {
             .Checked(chk) => chk,
             .Over => .Reject,
@@ -1081,7 +1081,7 @@ priv fn try_linearizable_in<M: Model<S, A> + Named<A>, S: std.Clone + std.Eq + s
         return fail_proof
     }
     let (comps, n_keys): (Vec<KeyComp>, u64) = coupled_components(log)
-    let budget: SearchBudget = SearchBudget.new(options.max_configs)
+    let budget = SearchBudget.new(options.max_configs)
     let over: bool = false
     let bad: Option<u64> = loop (p: u64 = 0) {
         if p >= comps.len() { break .None }
