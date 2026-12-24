@@ -56,7 +56,7 @@ typedef struct {
 #endif
     bool responsive;
     float requested_width, requested_height;
-    bool hidden, light;
+    bool hidden, light, encode_srgb;
     bool showcase, offscreen, readback, captured;
     bool counter, motion, started, moved, settled;
     GLuint fbo, color;
@@ -324,6 +324,13 @@ void blood_ui_wait(uint64_t ms) {
 }
 
 // Each window has its own EGL surface and resources on the UI thread's context.
+static bool needs_encoding(void) {
+    GLint encoding=GL_LINEAR;
+    glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER,GL_BACK,
+        GL_FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,&encoding);
+    return encoding!=GL_SRGB;
+}
+
 static bool select_window(Window *w) {
     if (active!=w && !eglMakeCurrent(eglGetCurrentDisplay(),w->target,w->target,eglGetCurrentContext()))
         return false;
@@ -402,6 +409,7 @@ static Window *new_secondary(Window *root) {
         w->target=eglCreatePbufferSurface(d,window_config,size);
     }
     if (!w->target || !select_window(w)) goto fail;
+    w->encode_srgb=needs_encoding();
     w->renderer=calloc(1,sizeof *w->renderer);
     if (!init_graphics(w)) goto fail;
     resize_scene(w);
@@ -467,7 +475,7 @@ static bool begin_offscreen(Window *w,int width,int height) {
         glBindTexture(GL_TEXTURE_2D,w->color);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
-        glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+        glTexImage2D(GL_TEXTURE_2D,0,GL_SRGB8_ALPHA8,width,height,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
         glBindTexture(GL_TEXTURE_2D,0);
         glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,w->color,0);
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE || glGetError()) return false;
@@ -488,20 +496,20 @@ uint64_t blood_ui_read_pixels(uint64_t host,uint8_t *dst,uint64_t len) {
     glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,dst);
     glBindFramebuffer(GL_FRAMEBUFFER,0);
     if (glGetError()) return 0;
-    uint8_t srgb[256];
-    for (unsigned i=0;i<256;i++) {
-        float c=i/255.f;
-        srgb[i]=lroundf(255.f*(c<=0.0031308f ? 12.92f*c : 1.055f*powf(c,1.f/2.4f)-0.055f));
-    }
     for (size_t y=0;y<(height+1)/2;y++) for (size_t x=0;x<width;x++) {
         uint8_t *a=dst+4*(y*width+x),*b=dst+4*((height-1-y)*width+x);
-        uint8_t top[]={srgb[b[2]],srgb[b[1]],srgb[b[0]],b[3]};
-        uint8_t bottom[]={srgb[a[2]],srgb[a[1]],srgb[a[0]],a[3]};
+        uint8_t top[]={b[2],b[1],b[0],b[3]};
+        uint8_t bottom[]={a[2],a[1],a[0],a[3]};
         memcpy(a,top,4);
         memcpy(b,bottom,4);
     }
     w->readback=true;
     return bytes;
+}
+
+static float linear_channel(uint8_t byte) {
+    float c=byte/255.f;
+    return c<=.04045f?c/12.92f:powf((c+.055f)/1.055f,2.4f);
 }
 
 // Only an offscreen render has defined pixels after eglSwapBuffers.
@@ -516,8 +524,19 @@ uint64_t blood_ui_screenshot(uint64_t h,const uint8_t *path,uint64_t len) {
     char name[4096];
     memcpy(name,path,len);
     name[len]=0;
-    bool ok=pixels && blood_ui_read_pixels(h,pixels,bytes)==bytes &&
-            png_image_write_to_file(&image,name,0,pixels,0,NULL);
+    bool ok=pixels && blood_ui_read_pixels(h,pixels,bytes)==bytes;
+    // PNG stores straight alpha. Undo premultiplication in linear space.
+    if (ok) {
+        for (size_t i=0;i<bytes;i+=4) {
+            unsigned a=pixels[i+3];
+            if (a==255) continue;
+            for (int j=0;j<3;j++) {
+                float c=a?fminf(1,linear_channel(pixels[i+j])*255.f/a):0;
+                pixels[i+j]=lroundf(255.f*(c<=.0031308f?12.92f*c:1.055f*powf(c,1.f/2.4f)-.055f));
+            }
+        }
+        ok=png_image_write_to_file(&image,name,0,pixels,0,NULL);
+    }
     png_image_free(&image);
     free(pixels);
     return ok;
@@ -794,7 +813,7 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
     const ImageInst *images, size_t nm) {
     glViewport(w->offscreen?0:w->input.left,w->offscreen?0:w->input.bottom,w->width,w->height);
     if (w->light) glClearColor(1,1,1,1);
-    else glClearColor(0.01f, 0.02f, 0.035f, 1);
+    else glClearColor(linear_channel(22),linear_channel(22),linear_channel(24),1);
     glClear(GL_COLOR_BUFFER_BIT);
     uint32_t mask[2][8]={{0}};
     for (size_t i=0;i<count;i++) ui_band_mask_set(mask[!!(items[i].flags&4)],ui_draw_band(items[i].flags));
@@ -869,9 +888,11 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
         if (glGetError() || lit < 100) return false;
     }
     if (w->offscreen) return true;
-    if (w->input.transform) {
+    if (w->input.transform || w->encode_srgb) {
         glBindFramebuffer(GL_FRAMEBUFFER,0);
-        if (!aurora_rotate(w->renderer,w->color,w->input.transform,w->input.surface_w,w->input.surface_h))
+        if (!aurora_rotate(w->renderer,w->color,w->input.transform,
+                           w->window?w->input.surface_w:w->frame_width,
+                           w->window?w->input.surface_h:w->frame_height,w->encode_srgb))
             return false;
     }
     ++w->frames;
@@ -898,7 +919,7 @@ uint64_t blood_ui_present_frame(uint64_t host,const QuadInst *q,uint64_t nq,cons
     }
     if (w->offscreen) {
         if (!begin_offscreen(w,w->width,w->height)) w->failed=true;
-    } else if (w->input.transform && !begin_offscreen(w,width,height)) w->failed=true;
+    } else if ((w->input.transform || w->encode_srgb) && !begin_offscreen(w,width,height)) w->failed=true;
     if (!w->failed && !draw_frame(w,q,nq,r,nr,bytes,len,clips,nc,t,nt,s,ns,icons,ni,images,nm)) w->failed=true;
     w->captured=w->offscreen && !w->failed;
     glBindFramebuffer(GL_FRAMEBUFFER,0);
@@ -923,7 +944,7 @@ static bool rotation_test(AuroraQuads *q) {
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
         glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
         glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,t&1?2:3,t&1?3:2,0,GL_RGBA,GL_UNSIGNED_BYTE,src);
-        ok=aurora_rotate(q,tex,t,3,2);
+        ok=aurora_rotate(q,tex,t,3,2,needs_encoding());
         glReadPixels(0,0,3,2,GL_RGBA,GL_UNSIGNED_BYTE,dst);
         for (int i=0;i<6;i++) if (memcmp(dst[i],src[expected[t][i]],4)) ok=false;
     }
@@ -931,10 +952,42 @@ static bool rotation_test(AuroraQuads *q) {
     return ok && !glGetError();
 }
 
+static bool color_test(Window *w) {
+    const uint8_t expected[][3]={{22,22,24},{37,73,103},{128,128,128},{188,188,188}};
+    QuadInst white={.rect={0,0,8,8}};
+    const uint16_t half[]={0x3800,0x3800,0x3800,0x3800};
+    memcpy(&white.fill,half,sizeof half);
+    printf("EGL attachment: %s\n",w->encode_srgb?"linear (shader encoding)":"sRGB");
+    for (int t=0;t<4;t++) {
+        printf("turn %d:",t);
+        for (int i=0;i<4;i++) {
+            bool stage=t || w->encode_srgb;
+            if (stage && !begin_offscreen(w,8,8)) return false;
+            glViewport(0,0,8,8);
+            const uint8_t *rgb=expected[i];
+            if (i==3) glClearColor(0,0,0,1);
+            else glClearColor(linear_channel(rgb[0]),linear_channel(rgb[1]),linear_channel(rgb[2]),1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (i==3 && !aurora_quads_draw(w->renderer,&white,1,NULL,0,8,8,1)) return false;
+            if (stage) {
+                glBindFramebuffer(GL_FRAMEBUFFER,0);
+                if (!aurora_rotate(w->renderer,w->color,t,8,8,w->encode_srgb)) return false;
+            }
+            uint8_t px[4];
+            glReadPixels(4,4,1,1,GL_RGBA,GL_UNSIGNED_BYTE,px);
+            printf(" #%02x%02x%02x",px[0],px[1],px[2]);
+            for (int c=0;c<3;c++) if (abs(px[c]-rgb[c])>1) return false;
+        }
+        puts("");
+    }
+    return !glGetError();
+}
+
 static bool windows_test(void) {
     uint64_t a=blood_ui_open(360,800,(const uint8_t *)"First",5,0);
     if (!a) return false;
     Window *root=active;
+    if (!color_test(root)) return false;
     if (!rotation_test(root->renderer)) return false;
     puts("PASS native pixel mapping: 0/90/180/270");
     glClearColor(0,0,1,1);
@@ -960,7 +1013,7 @@ static bool windows_test(void) {
     glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,corner);
     glReadPixels(active->frame_width/2,active->frame_height/2,1,1,GL_RGBA,GL_UNSIGNED_BYTE,center);
     glBindFramebuffer(GL_FRAMEBUFFER,0);
-    if (corner[3] || center[3]<190 || center[3]>192 || center[0]!=center[3]) return false;
+    if (corner[3] || center[3]<190 || center[3]>192 || abs(center[0]-225)>1) return false;
     if (active->extended && (!blood_ui_set_window_level(b,0) || !blood_ui_set_visible(b,1))) return false;
     uint8_t path[]="/tmp/blood-window-XXXXXX";
     int fd=mkstemp((char *)path);
@@ -1205,7 +1258,7 @@ int main(int argc, char **argv) {
     CHECK(ctx != EGL_NO_CONTEXT);
 #ifdef AURORA_APP
     // Blood supplies linear premultiplied color. Request hardware sRGB
-    // encoding after blending, leaving offscreen readback in linear RGBA.
+    // encoding after blending. Check the actual attachment after make-current.
     const char *extensions=eglQueryString(d,EGL_EXTENSIONS);
     if (live && extensions && strstr(extensions,"EGL_KHR_gl_colorspace")) {
         const EGLint srgb[]={EGL_GL_COLORSPACE_KHR,EGL_GL_COLORSPACE_SRGB_KHR,EGL_NONE};
@@ -1218,6 +1271,9 @@ int main(int argc, char **argv) {
                        : eglCreatePbufferSurface(d, cfg, size);
     CHECK(surface != EGL_NO_SURFACE);
     CHECK(eglMakeCurrent(d, surface, surface, ctx));
+#ifdef AURORA_APP
+    w.encode_srgb=needs_encoding();
+#endif
     printf("%s / %s\n", glGetString(GL_VERSION), glGetString(GL_RENDERER));
     CHECK(aurora_quads_init(&q));
     if (bench) {

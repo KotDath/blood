@@ -345,13 +345,18 @@ custom archives for grapheme counting. Context is cleared on blur and
 omitted above 3900 bytes. Surrounding deletion accepts whole graphemes at
 a collapsed caret when the input queue can hold the edit and commit.
 
-The EGL window requests sRGB encoding after linear blending. Drivers without
-`EGL_KHR_gl_colorspace` fall back to their default surface and may look darker.
+The dark clear color matches Linux (`#161618`). The host queries the actual
+EGL back buffer encoding. An unrotated sRGB window blends directly. Other
+windows use an sRGB texture to retain dark shades during linear blending.
+The final pass rotates the image and encodes RGB only for linear targets.
+`--wayland-windows` checks the background, button blue, gray and half-white
+over black at all four rotations before handing the frame to the compositor.
 FreeType and HarfBuzz provide measurement and atlas rendering. The GLES
 passes respect base/overlay draw bands: rounded fills, borders, gradients
 and shadows, triangles, uploaded RGBA images, strokes, Unicode icon
 fallbacks and text. Offscreen passes support top-down BGRA8 sRGB readback.
-`Window.screenshot` writes the latest offscreen frame to PNG. Call it
+`Window.screenshot` converts premultiplied colors to straight alpha in
+linear space and writes the latest offscreen frame to PNG. Call it
 before the next onscreen present: EGL may discard pixels after swapping,
 and the host avoids an extra full-frame copy during normal presentation.
 External slots accept CPU uploads in RGBA or BGRA order with row padding.

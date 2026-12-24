@@ -375,7 +375,7 @@ static bool attach(GLuint program, GLenum kind, const char *src) {
 // Aurora's compositor expects a native-size buffer with pre-rotated content.
 // Map each physical pixel to the same logical pixel as input.c:position,
 // accounting for GL's bottom-left origin. No filtering or CPU readback.
-bool aurora_rotate(AuroraQuads *q,GLuint texture,int transform,int width,int height) {
+bool aurora_rotate(AuroraQuads *q,GLuint texture,int transform,int width,int height,bool encode) {
     if (!q->rotate_program) {
         GLuint p=glCreateProgram();
         if (!p) return false;
@@ -385,12 +385,15 @@ bool aurora_rotate(AuroraQuads *q,GLuint texture,int transform,int width,int hei
             "gl_Position=vec4(a*2.-1.,0.,1.);}") &&
             attach(p,GL_FRAGMENT_SHADER,
             "#version 300 es\nprecision highp float;precision highp int;"
-            "uniform highp sampler2D frame;uniform int turn;out vec4 color;"
+            "uniform highp sampler2D frame;uniform int turn;uniform bool encode;out vec4 color;"
             "void main(){ivec2 p=ivec2(gl_FragCoord.xy),last=textureSize(frame,0)-1;"
             "if(turn==1)p=ivec2(p.y,last.y-p.x);"
             "else if(turn==2)p=last-p;"
             "else if(turn==3)p=ivec2(last.x-p.y,p.x);"
-            "color=texelFetch(frame,p,0);}")) {
+            "color=texelFetch(frame,p,0);"
+            "if(encode){vec3 c=color.rgb;"
+            "color.rgb=mix(12.92*c,1.055*pow(c,vec3(1./2.4))-.055,"
+            "greaterThan(c,vec3(.0031308)));}}")) {
             glLinkProgram(p);
             glGetProgramiv(p,GL_LINK_STATUS,&linked);
         }
@@ -403,6 +406,7 @@ bool aurora_rotate(AuroraQuads *q,GLuint texture,int transform,int width,int hei
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D,texture);
     glUniform1i(glGetUniformLocation(q->rotate_program,"turn"),transform);
+    glUniform1i(glGetUniformLocation(q->rotate_program,"encode"),encode);
     glBindVertexArray(0);
     glDrawArrays(GL_TRIANGLES,0,3);
     glBindTexture(GL_TEXTURE_2D,0);
