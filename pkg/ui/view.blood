@@ -1812,6 +1812,7 @@ pub struct FieldBinding {
     kind: ui.authority.FieldKind
     value_len: u32 = 0
     read_only: bool = false
+    share_ime_context: bool = false
     editor: Option<EditorTarget> = .None
 }
 
@@ -2397,6 +2398,9 @@ priv fn declare_field_styled<Msg>(mut v: View<Msg>, key: str, label: str, w: Siz
 /// font inherited from `style` or `Font.body()` when `style` is unset).
 @derive(Copy)
 pub struct FieldSpec {
+    /// Allow a supporting system input method to read this text_field's value
+    /// and selection while focused. Keep disabled for sensitive input.
+    share_ime_context: bool = false
     w: ui.Sizing = ui.Sizing.Fill
     h: ui.Sizing = ui.Sizing.Fixed { pt: 34.0 }
     /// Explicit font override; `.None` uses `style`'s font (or `ui.Font.body()` when unset).
@@ -2432,6 +2436,7 @@ priv fn text_field_declare<Msg>(mut v: View<Msg>, key: str, label: str, f: ui.Te
     if v.drag_request is .Some(_) || v.request_consumed || v.reply is .Some(_) || v.input_request is .Some(_) || v.is_probe { return .None }
     let count = f.append_stops(mut v.field_stops)
     v.fields[v.fields.len() - 1].stop_count = count
+    v.fields[v.fields.len() - 1].share_ime_context = spec.share_ime_context && !f.read_only
     .None
 }
 

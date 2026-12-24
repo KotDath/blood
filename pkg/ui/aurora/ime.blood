@@ -1,0 +1,17 @@
+namespace ui.aurora
+
+/// Wayland counts bytes; each Blood delete key removes a grapheme.
+/// Reject requests that split a cluster or cross the supplied context.
+@export("blood_aurora_delete_count")
+pub fn delete_count(bytes: [u8], start: u64, end: u64) -> i32 {
+    if start > end || end > bytes.len || bytes.len > 3900u64 { return -1 }
+    let pos = 0u64
+    let count = 0i32
+    while pos < end {
+        let next = ui.next_utf8_cluster(bytes, pos, bytes.len)
+        if next <= pos || next > end || (pos < start && next > start) { return -1 }
+        if pos >= start { count += 1 }
+        pos = next
+    }
+    count
+}

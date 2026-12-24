@@ -10,6 +10,8 @@ static void sync_panel(AuroraInput *in, bool full) {
     if (!in->ime || !in->entered) return;
     if (!in->focused) {
         if (in->enabled) {
+            zwp_text_input_v2_set_surrounding_text(in->ime, "", 0, 0);
+            zwp_text_input_v2_update_state(in->ime, in->serial, ZWP_TEXT_INPUT_V2_UPDATE_STATE_CHANGE);
             zwp_text_input_v2_hide_input_panel(in->ime);
             zwp_text_input_v2_disable(in->ime, in->surface);
             in->enabled = in->composing = false;
@@ -30,10 +32,13 @@ static void sync_panel(AuroraInput *in, bool full) {
 
 void ime_update(AuroraInput *in, bool focused, const uint8_t *value, size_t length,
                 size_t caret, size_t anchor) {
-    if (!in->ime) return;
-    if (length > 3900 || caret > length || anchor > length) length = caret = anchor = 0;
+    if (!focused || length > 3900 || caret > length || anchor > length ||
+        (length && (!value || memchr(value,0,length) || ui_utf8_clamp(value,length,length)!=length ||
+        (caret<length && (value[caret]&0xc0)==0x80) || (anchor<length && (value[anchor]&0xc0)==0x80))))
+        length = caret = anchor = 0;
     if (in->focused == focused && in->caret == caret && in->anchor == anchor &&
         strlen(in->surrounding) == length && (!length || !memcmp(in->surrounding, value, length))) return;
+    if (length < strlen(in->surrounding)) memset(in->surrounding,0,sizeof in->surrounding);
     if (length) memcpy(in->surrounding, value, length);
     in->surrounding[length] = 0;
     in->caret = caret;
@@ -54,6 +59,7 @@ static void leave(void *data, TextInput *ti, uint32_t serial, struct wl_surface 
     (void)ti; (void)serial; (void)surface;
     AuroraInput *in = data;
     in->entered = in->enabled = in->composing = false;
+    ime_update(in,false,NULL,0,0,0);
     input_push(in, 12, 0, 0);
 }
 static void changed(void *data, TextInput *ti, uint32_t serial, uint32_t flags) {
@@ -98,16 +104,22 @@ static void key(void *data, TextInput *ti, uint32_t time, uint32_t code, uint32_
     case 0xff0d: case 0xff8d: input_push(in, 7, 13, 0); break;
     }
 }
+extern int32_t blood_aurora_delete_count(const uint8_t *,size_t,uint64_t,uint64_t);
+
 static void erase(void *data, TextInput *ti, uint32_t before, uint32_t after) {
     (void)ti;
     AuroraInput *in = data;
     if (!in->enabled) return;
     size_t pos = in->caret;
     size_t end = strlen(in->surrounding);
-    if (before > pos || after > end - pos) return;
-    for (size_t i = pos - before; i < pos + after && !in->failed; i++) {
-        if ((in->surrounding[i] & 0xc0) != 0x80) input_push(in, 7, i < pos ? 127 : 63272, 0);
-    }
+    if (before > pos || after > end - pos || in->anchor!=pos) return;
+    const uint8_t *bytes=(const uint8_t *)in->surrounding;
+    int32_t left=blood_aurora_delete_count(bytes,end,pos-before,pos);
+    int32_t right=blood_aurora_delete_count(bytes,end,pos,pos+after);
+    // Reserve room for the commit that normally follows a replacement.
+    if (left<0 || right<0 || in->length+left+right>=sizeof in->queue/sizeof in->queue[0]) return;
+    for (int32_t i=0;i<left;i++) input_push(in,7,127,0);
+    for (int32_t i=0;i<right;i++) input_push(in,7,63272,0);
 }
 // Optional v2 notifications that have no equivalent in the single-line demo.
 static void panel(void *d, TextInput *t, uint32_t s, int32_t x, int32_t y, int32_t w, int32_t h) {

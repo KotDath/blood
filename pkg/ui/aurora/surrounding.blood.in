@@ -1,0 +1,22 @@
+namespace ui.engine
+
+/// Pass the actual field value, excluding placeholder and preedit text.
+/// Wayland wants UTF-8 byte positions in selection order, not UTF-16 offsets.
+fn aurora_sync_field<Msg>(w: ui.Scene<Msg>, host: u64) needs { ui.WindowHost } {
+    if host == 0u64 { return }
+    let bytes = w.slab.v.decl.bytes.view_of()
+    if !w.staged && w.slab.shown.ime_cursor.active != 0u32 {
+        if focused_single_field(w) is .Some(f) && f.share_ime_context && f.id == w.focused() {
+            if current_span(w, f.id) is .Some(span) && span.1 == f.value_len {
+                let at = span.0.to_u64()
+                let n = span.1.to_u64()
+                let sel = input_selection(w, f.id, f)
+                if at + n <= bytes.len && sel.caret <= n && sel.anchor <= n {
+                    let _ = ui.WindowHost.aurora_surrounding(host, bytes[at..at + n], sel.caret, sel.anchor)
+                    return
+                }
+            }
+        }
+    }
+    let _ = ui.WindowHost.aurora_surrounding(host, bytes[0u64..0u64], 0u64, 0u64)
+}

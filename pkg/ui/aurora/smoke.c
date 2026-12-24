@@ -367,11 +367,16 @@ uint64_t blood_ui_poll_live(uint64_t host, uint64_t ms, HostEvent *ev, uint64_t 
 uint64_t blood_ui_set_ime_cursor(uint64_t host, const ImeCursor *c, uint64_t count) {
     Window *w=(Window *)(uintptr_t)host;
     if (!c || !count) return 0;
-    if (w->scripted) w->input.focused=c->active;
     float scale=w->input.scale;
     if (w->input.ime && c->active)
         zwp_text_input_v2_set_cursor_rectangle(w->input.ime,c->x*scale,c->y*scale,c->w*scale,c->h*scale);
-    ime_update(&w->input,c->active,NULL,0,0,0);
+    if (!c->active || !w->input.focused) ime_update(&w->input,c->active,NULL,0,0,0);
+    return 1;
+}
+
+uint64_t blood_ui_aurora_surrounding(uint64_t host,const uint8_t *text,uint64_t len,uint64_t caret,uint64_t anchor) {
+    if (!live_host(host) || !active->input.focused) return 0;
+    ime_update(&active->input,true,text,len,caret,anchor);
     return 1;
 }
 
@@ -468,7 +473,9 @@ static bool draw_frame(Window *w, const QuadInst *items, size_t count,
         if (w->step>=3 && top[1]<=40) w->seen_one=true;
         for (size_t i=0;i<nr;i++) {
             if (runs[i].byte_len==sizeof sample-1 && runs[i].byte_off+sizeof sample-1<=len &&
-                !memcmp(bytes+runs[i].byte_off,sample,sizeof sample-1)) w->committed=true;
+                !memcmp(bytes+runs[i].byte_off,sample,sizeof sample-1) &&
+                !strcmp(w->input.surrounding,sample) && w->input.caret==sizeof sample-1 &&
+                w->input.anchor==w->input.caret) w->committed=true;
         }
         // The Cyrillic heading sits on the clear background, without a quad.
         GLubyte label[520 * 64 * 4];

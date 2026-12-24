@@ -83,7 +83,7 @@ and m4 available (set `-DMESON=/path/to/meson.py` for an unpacked Meson):
 cmake -S "$src" -B "$out/sdk-build" -DAURORA_RPM=ON \
   -DCORE_ARCHIVE="$core" -DTEXT_PROTOCOL="$TEXT_PROTOCOL" -DCMAKE_BUILD_TYPE=Release
 cmake --build "$out/sdk-build" --target rpm -j4
-rpm="$out/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0.1-5.x86_64.rpm"
+rpm="$out/sdk-build/rpm/RPMS/x86_64/ru.kotdath.bloodcounter-0.1-6.x86_64.rpm"
 rpm-validator -p regular --color never "$rpm"
 ```
 
@@ -117,7 +117,7 @@ Copy the signed x86_64 package to the emulator's Downloads directory.
 In an unlocked user session:
 
 ```sh
-rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-5.x86_64.rpm"
+rpm="$HOME/Downloads/ru.kotdath.bloodcounter-0.1-6.x86_64.rpm"
 gdbus call --system --dest ru.omp.APM --object-path /ru/omp/APM \
   --method ru.omp.APM.Install "$rpm" '{}'
 # After APM reports success:
@@ -147,8 +147,16 @@ when the compositor advertises a positive rate, UTF-8 Wayland
 clipboard (up to 1 MiB), system IME and hide/restore/close. Interactive scale uses
 the short edge divided by 360, clamped to 1–3, times the user zoom.
 Scale is reduced to fit larger requested logical sizes. The scripted
-counter test uses 2 px/pt. The IME cursor ABI carries selection offsets
-without surrounding text; predictive replacement is limited.
+counter test uses 2 px/pt.
+
+`View.text_field` keeps surrounding text private by default. For a public
+field, `ui.FieldSpec { share_ime_context: true }` allows the system IME to
+receive the focused field's UTF-8 value and directional selection. Never
+enable this for secrets. `core.cmake` inserts the Aurora service and
+presentation hook in the temporary Blood workspace. Keep `ime.blood` in
+custom archives for grapheme counting. Context is cleared on blur and
+omitted above 3900 bytes. Surrounding deletion accepts whole graphemes at
+a collapsed caret when the input queue can hold the edit and commit.
 
 FreeType and HarfBuzz provide measurement and atlas rendering. The GLES
 passes respect base/overlay draw bands: rounded fills, borders, gradients

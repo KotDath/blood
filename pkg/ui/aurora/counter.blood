@@ -48,6 +48,7 @@ priv fn draw(s: Counter, mut v: ui.View<Msg>) {
             v.system_symbol("edit", "pencil", 28.0, 20.0, 0, .StyleInk)
         })
         v.text_field("name", "Введите название", s.name, ui.FieldSpec {
+            share_ime_context: true
             w: .Fixed(260.0), h: .Fixed(40.0), style: field
         }, edit)
         v.canvas_static("progress", ui.Size { w: 260.0, h: 20.0 }, |mut c| {
